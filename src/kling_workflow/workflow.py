@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -22,6 +23,7 @@ from .assets import (
     scan_sku_images,
 )
 from .client import (
+    DownloadTargetExists,
     KlingError,
     NetworkUnknownOutcome,
     RemoteElement,
@@ -41,6 +43,11 @@ _PROMPT_NAME = "可灵提示词.md"
 _VIDEO_REPORT_NAME = "视频校验.json"
 _CACHE_NAME = "element-cache.json"
 _RUN_NAME = re.compile(r"^\d{8}-\d{6}$")
+_CANDIDATE_NONCE = re.compile(r"^[0-9a-f]{32}$")
+_CANDIDATE_TOKEN_HEX_LENGTH = 16
+_TASK4_TEMP_RANDOM_LENGTH = 8
+_WINDOWS_MAX_PATH = 259
+_MAX_CANDIDATE_COLLISIONS = 8
 _JWT_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?![A-Za-z0-9_-])"
 )
@@ -51,6 +58,21 @@ _BASE64_PATTERN = re.compile(
 )
 _KEY_PATTERN = re.compile(
     r"(?i)\b(?:access[-_ ]?key|secret[-_ ]?key|api[-_ ]?key)\s*[:=]\s*[^\s,;]+"
+)
+_AK_SK_VALUE_PATTERN = re.compile(r"(?i)\b(?:ak|sk)[_-][A-Za-z0-9_./+=-]{8,}")
+_SENSITIVE_FIELD_FRAGMENTS = (
+    "accesskey",
+    "secretkey",
+    "apikey",
+    "authorization",
+    "credential",
+    "password",
+    "bearer",
+    "token",
+    "jwt",
+    "signature",
+    "signedurl",
+    "downloadurl",
 )
 _SAFE_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _GLOBAL_LOCK_GUARD = threading.Lock()
@@ -133,6 +155,7 @@ class Workflow:
         video_paths = self._reference_videos(video_source)
         if not video_paths:
             raise WorkflowError("效果参考视频目录中没有 MP4 或 MOV 文件")
+        video_snapshot = self._snapshot_reference_videos(video_source)
 
         try:
             run = self.store.create_run(sku, now=self._now())
@@ -147,6 +170,7 @@ class Workflow:
             manifest = self.video_analyzer(video_paths, run_dir)
             if not isinstance(manifest, AnalysisManifest):
                 raise WorkflowError("参考视频分析器返回的数据结构无效")
+            self._verify_video_manifest(manifest.to_dict(), video_snapshot, video_source)
             payload = self._prepared_payload(prepared, manifest)
             self._write_exclusive(run_dir / _INPUT_NAME, _json_bytes(payload))
             self._write_metadata(
@@ -181,56 +205,129 @@ class Workflow:
         with _locked(run_path / ".workflow.lock"):
             run = self._load_run(run_path)
             metadata = self._read_metadata(run_path)
-            if run.status is not TaskStatus.ANALYZING:
-                if run.status is TaskStatus.WAITING_APPROVAL:
-                    expected = self._render_saved_prompt(run, metadata)
-                    if _same_file_bytes(run_path / _PROMPT_NAME, expected.encode("utf-8")):
-                        return run
-                raise WorkflowError("只有分析中的任务可以保存提示词；已有任务内容不会被覆盖")
             if not isinstance(analysis, Mapping) or not analysis:
                 raise WorkflowError("动作与镜头分析必须是非空结构化字段映射")
             try:
                 analysis_bytes = _json_bytes(dict(analysis))
                 parsed_analysis = json.loads(analysis_bytes.decode("utf-8"))
+                if not isinstance(shots, Sequence) or isinstance(shots, (str, bytes)):
+                    raise WorkflowError("分镜必须是结构化镜头列表")
+                if not shots or any(not isinstance(shot, ShotPlan) for shot in shots):
+                    raise WorkflowError("分镜必须是结构化镜头列表")
+                shots_payload = [
+                    {"index": shot.index, "duration": shot.duration, "prompt": shot.prompt}
+                    for shot in shots
+                ]
                 prompt_markdown = render_prompt_markdown(
                     shots,
-                    duration=sum(shot.duration for shot in shots)
-                    if isinstance(shots, Sequence) and all(isinstance(shot, ShotPlan) for shot in shots)
-                    else None,
+                    duration=sum(shot.duration for shot in shots),
                     sku=run.sku,
                     analysis=parsed_analysis,
                 )
             except (PromptError, TypeError, ValueError, OverflowError) as exc:
                 raise WorkflowError(_safe_text(str(exc)) or "分镜或结构化分析无效") from None
-            if metadata.get("sku") != run.sku or metadata.get("stage") != "analysis":
+            analysis_markdown = _render_analysis_markdown(parsed_analysis)
+            analysis_payload = analysis_markdown.encode("utf-8")
+            prompt_payload = prompt_markdown.encode("utf-8")
+            digest = prompt_sha256(prompt_markdown)
+            _assert_no_sensitive_content(
+                {
+                    "analysis": parsed_analysis,
+                    "shots": shots_payload,
+                    "analysis_markdown": analysis_markdown,
+                    "prompt_markdown": prompt_markdown,
+                }
+            )
+
+            if metadata.get("sku") != run.sku:
                 raise WorkflowError("任务分析记录不完整或款号不匹配")
+            if metadata.get("stage") == "waiting_approval":
+                if not self._same_prompt_transaction(
+                    run_path,
+                    run,
+                    metadata,
+                    parsed_analysis,
+                    shots_payload,
+                    analysis_payload,
+                    prompt_payload,
+                    digest,
+                ):
+                    raise WorkflowError("已有分析内容冲突，不会覆盖；请保留当前任务并人工处理")
+                if run.status is TaskStatus.ANALYZING:
+                    return self._update_run(
+                        run_path,
+                        status=TaskStatus.WAITING_APPROVAL,
+                        prompt_sha256=digest,
+                    )
+                if run.status is TaskStatus.WAITING_APPROVAL and run.prompt_sha256 == digest:
+                    return run
+                raise WorkflowError("提示词事务与任务记录不一致，不会覆盖")
+
+            if run.status is not TaskStatus.ANALYZING or metadata.get("stage") != "analysis":
+                raise WorkflowError("只有分析中的任务可以保存提示词；已有任务内容不会被覆盖")
             manifest = metadata.get("video_manifest")
             if not isinstance(manifest, Mapping) or manifest.get("status") != "ready":
                 raise WorkflowError("参考视频未全部成功离线分析，不能保存待确认提示词")
+            if metadata.get("analysis") is not None or metadata.get("shots") is not None:
+                raise WorkflowError("现有分析记录不符合初始状态，不会覆盖")
 
-            analysis_markdown = _render_analysis_markdown(parsed_analysis)
-            self._write_exclusive_group(
-                (
-                    (run_path / _ANALYSIS_NAME, analysis_markdown.encode("utf-8")),
-                    (run_path / _PROMPT_NAME, prompt_markdown.encode("utf-8")),
-                )
-            )
-            metadata.update(
+            next_metadata = dict(metadata)
+            next_metadata.update(
                 {
                     "stage": "waiting_approval",
                     "analysis": parsed_analysis,
-                    "shots": [
-                        {"index": shot.index, "duration": shot.duration, "prompt": shot.prompt}
-                        for shot in shots
-                    ],
+                    "shots": shots_payload,
+                    "prompt_sha256": digest,
                 }
             )
-            self._write_metadata(run_path, metadata)
+            # Validate the complete transaction before publishing any file.
+            _json_bytes(next_metadata)
+            self._assert_exclusive_compatible(run_path / _ANALYSIS_NAME, analysis_payload)
+            self._assert_exclusive_compatible(run_path / _PROMPT_NAME, prompt_payload)
+            self._write_exclusive(run_path / _ANALYSIS_NAME, analysis_payload)
+            self._write_exclusive(run_path / _PROMPT_NAME, prompt_payload)
+            self._write_metadata(run_path, next_metadata)
             return self._update_run(
                 run_path,
                 status=TaskStatus.WAITING_APPROVAL,
-                prompt_sha256=prompt_sha256(prompt_markdown),
+                prompt_sha256=digest,
             )
+
+    def _same_prompt_transaction(
+        self,
+        run_dir: Path,
+        run: RunRecord,
+        metadata: Mapping[str, object],
+        analysis: object,
+        shots: object,
+        analysis_markdown: bytes,
+        prompt_markdown: bytes,
+        digest: str,
+    ) -> bool:
+        expected_keys = {
+            "schema_version",
+            "sku",
+            "stage",
+            "element_fingerprint",
+            "prepared",
+            "video_manifest",
+            "analysis",
+            "shots",
+            "prompt_sha256",
+        }
+        if set(metadata) != expected_keys:
+            return False
+        if metadata.get("prompt_sha256") != digest:
+            return False
+        if not hmac.compare_digest(_json_bytes(metadata.get("analysis")), _json_bytes(analysis)):
+            return False
+        if not hmac.compare_digest(_json_bytes(metadata.get("shots")), _json_bytes(shots)):
+            return False
+        if not _same_file_bytes(run_dir / _ANALYSIS_NAME, analysis_markdown):
+            return False
+        if not _same_file_bytes(run_dir / _PROMPT_NAME, prompt_markdown):
+            return False
+        return run.prompt_sha256 in {None, digest}
 
     def generate(
         self,
@@ -257,6 +354,7 @@ class Workflow:
             metadata = self._read_metadata(run_dir)
             self._verify_saved_prompt(run, metadata)
             prepared = self._prepare_current_assets(run, metadata)
+            self._verify_reference_video_sources(metadata)
             self._read_credentials_if_configured()
 
             run = self._update_run(run_dir, status=TaskStatus.APPROVED)
@@ -264,6 +362,14 @@ class Workflow:
             self._write_metadata(run_dir, metadata)
 
             try:
+                if run.video_external_id:
+                    remote_video = self._query_video_external(run, run.video_external_id)
+                    run = self._persist_video_task(run, remote_video)
+                    return self._poll_download_and_validate(run, remote_video)
+                if run.video_task_id:
+                    remote_video = self._query_video_task(run, run.video_task_id)
+                    return self._poll_download_and_validate(run, remote_video)
+
                 element = self._confirmed_cached_element(run, metadata)
                 if element is None:
                     if run.element_external_id:
@@ -283,7 +389,7 @@ class Workflow:
                         run = self._persist_element_task(run, remote)
                         element = self._poll_element(run, remote)
                 else:
-                    run = self._persist_element_task(run, element)
+                    run = self._persist_cached_element_task(run, element)
 
                 if element.status != "succeed" or not self._valid_element_id(element.element_id):
                     raise WorkflowError("可灵元素尚未完成，任务保留待续查；不会重复提交")
@@ -427,6 +533,8 @@ class Workflow:
             raise WorkflowError("无法安全查询可灵元素；保留 external_task_id 供后续续查") from None
         if not isinstance(remote, RemoteElement):
             remote = self._as_element(remote)
+        if remote.external_task_id != external_id:
+            raise WorkflowError("可灵元素查询编号与本地 external_task_id 不一致，已停止恢复")
         return remote
 
     def _query_element_task(self, run: RunRecord, task_id: str) -> RemoteElement:
@@ -519,6 +627,20 @@ class Workflow:
         self._write_metadata(run.run_dir, metadata)
         return run
 
+    def _persist_cached_element_task(self, run: RunRecord, remote: RemoteElement) -> RunRecord:
+        task_id = self._safe_remote_identifier(remote.task_id)
+        if task_id is None or not self._valid_element_id(remote.element_id):
+            raise WorkflowError("缓存元素查询缺少有效任务或元素编号，已停止复用")
+        run = self._update_run(
+            run.run_dir,
+            status=TaskStatus.ELEMENT_PROCESSING,
+            element_task_id=task_id,
+        )
+        metadata = self._read_metadata(run.run_dir)
+        metadata.update({"stage": "element_processing", "cached_element": True})
+        self._write_metadata(run.run_dir, metadata)
+        return run
+
     def _persist_video_task(self, run: RunRecord, remote: RemoteTask) -> RunRecord:
         task_id = self._safe_remote_identifier(remote.task_id)
         if task_id is None:
@@ -566,54 +688,315 @@ class Workflow:
         return self._download_and_validate(run, remote)
 
     def _download_and_validate(self, run: RunRecord, remote: RemoteVideo) -> RunRecord:
-        target = run.run_dir / f"{run.sku}_{run.run_dir.name}.mp4"
-        self._assert_safe_run_dir(run.run_dir, run.sku)
-        _reject_reparse_components(target)
-        metadata = self._read_metadata(run.run_dir)
-        if target.exists() and not metadata.get("download_started"):
-            raise WorkflowError(f"视频输出已存在，已保留原文件：{target.name}")
-        metadata.update({"stage": "download", "download_started": True})
-        self._write_metadata(run.run_dir, metadata)
-        run = self._update_run(run.run_dir, status=TaskStatus.DOWNLOADING)
-        try:
-            if not target.exists():
-                self._client().download(
-                    remote.download_url,
-                    target,
-                    allowed_root=self.paths.results,
+        run_dir = self._assert_safe_run_dir(run.run_dir, run.sku)
+        final = run_dir / f"{run.sku}_{run_dir.name}.mp4"
+        _reject_reparse_components(final)
+        metadata = self._read_metadata(run_dir)
+        transaction = metadata.get("download_transaction")
+        if transaction is None:
+            if final.exists():
+                raise WorkflowError(f"视频输出已存在，已保留原文件：{final.name}")
+            candidate_nonce, candidate_name = self._new_candidate_identity(run.sku, run_dir)
+            task_id = self._safe_remote_identifier(run.video_task_id or remote.task_id)
+            external_id = run.video_external_id
+            if task_id is None and external_id is None:
+                raise WorkflowError("下载缺少本任务视频编号，不能建立归属记录")
+            transaction = {
+                "status": "planned",
+                "candidate": candidate_name,
+                "candidate_nonce": candidate_nonce,
+                "candidate_collisions": [],
+                "planned_final": final.name,
+                "video_task_id": task_id,
+                "video_external_id": external_id,
+            }
+            metadata.update({"stage": "download_planned", "download_transaction": transaction})
+            self._write_metadata(run_dir, metadata)
+        if not isinstance(transaction, Mapping):
+            raise WorkflowError("下载事务记录无效；候选与正式文件均保留")
+        transaction = dict(transaction)
+        candidate, final = self._download_paths(run_dir, run.sku, transaction)
+        self._assert_task4_temporary_path_budget(candidate)
+        self._verify_download_transaction_identity(run, remote, transaction)
+        run = self._update_run(run_dir, status=TaskStatus.DOWNLOADING)
+
+        state = transaction.get("status")
+        if state == "planned":
+            if candidate.exists():
+                raise WorkflowError("计划中的候选文件已存在但没有持久归属证明；已保留并停止")
+            if final.exists():
+                raise WorkflowError(f"正式视频输出已存在且不属于本次任务；已保留：{final.name}")
+            while True:
+                try:
+                    downloaded = self._client().download(
+                        remote.download_url,
+                        candidate,
+                        allowed_root=self.paths.results,
+                    )
+                except DownloadTargetExists:
+                    transaction = self._replan_after_candidate_collision(
+                        run_dir, metadata, transaction, candidate, run.sku
+                    )
+                    candidate, final = self._download_paths(run_dir, run.sku, transaction)
+                    self._assert_task4_temporary_path_budget(candidate)
+                    continue
+                except Exception:
+                    raise WorkflowError("候选视频下载失败；下载计划已保留，可只读续查") from None
+                break
+            try:
+                if Path(downloaded).resolve(strict=True) != candidate.resolve(strict=True):
+                    raise WorkflowError("下载器返回的候选路径与已批准路径不一致")
+                self._assert_regular_output(candidate, run_dir)
+                candidate_stat = candidate.lstat()
+                transaction.update(
+                    {
+                        "status": "downloaded",
+                        "file_identity": {
+                            "device": int(candidate_stat.st_dev),
+                            "inode": int(candidate_stat.st_ino),
+                        },
+                        "size_bytes": int(candidate_stat.st_size),
+                        "sha256": _sha256_file(candidate),
+                    }
                 )
-            self._assert_regular_output(target, run.run_dir)
-            validation = self._validate_video(target)
+            except WorkflowError:
+                raise
+            except Exception:
+                raise WorkflowError("候选下载文件无法安全归属；已保留证据") from None
+            metadata.update({"stage": "downloaded", "download_transaction": transaction})
+            self._write_metadata(run_dir, metadata)
+            state = "downloaded"
+
+        if state == "downloaded":
+            self._assert_owned_download_file(candidate, run_dir, transaction)
+            if final.exists():
+                raise WorkflowError("校验前正式视频文件已存在且不属于本次任务；已保留")
+            try:
+                validation = self._validate_video(candidate)
+            except WorkflowError:
+                metadata.update(
+                    {
+                        "stage": "validation_pending",
+                        "download_transaction": transaction,
+                        "validation_pending": "等待/未通过真实视频校验",
+                    }
+                )
+                self._write_metadata(run_dir, metadata)
+                raise
+            self._assert_owned_download_file(candidate, run_dir, transaction)
             report = {
                 "validated": True,
-                "size_bytes": target.stat().st_size,
-                "sha256": _sha256_file(target),
+                "candidate": candidate.name,
+                "size_bytes": transaction["size_bytes"],
+                "sha256": transaction["sha256"],
+                "video_task_id": transaction.get("video_task_id"),
+                "video_external_id": transaction.get("video_external_id"),
                 "validation": validation,
             }
-            self._write_exclusive(run.run_dir / _VIDEO_REPORT_NAME, _json_bytes(report))
+            report_bytes = _json_bytes(report)
+            self._write_exclusive(run_dir / _VIDEO_REPORT_NAME, report_bytes)
+            transaction.update({"status": "validated", "validation": validation})
             metadata.update(
                 {
-                    "stage": "complete",
+                    "stage": "validated",
+                    "download_transaction": transaction,
                     "video_report": report,
                     "remote_result": self._safe_remote_fields(remote),
                 }
             )
-            self._write_metadata(run.run_dir, metadata)
-            return self._update_run(run.run_dir, status=TaskStatus.COMPLETED)
-        except WorkflowError as exc:
+            self._write_metadata(run_dir, metadata)
+            state = "validated"
+
+        if state == "validated":
+            if candidate.exists():
+                self._assert_owned_download_file(candidate, run_dir, transaction)
+                if final.exists():
+                    raise WorkflowError("正式视频文件已存在；候选与正式输出均保留，需人工处理")
+                try:
+                    self._publish_video_candidate(candidate, final)
+                except FileExistsError:
+                    raise WorkflowError("正式视频文件发生并发冲突；已保留现有文件") from None
+                self._assert_owned_download_file(final, run_dir, transaction)
+                if candidate.exists():
+                    raise WorkflowError("正式视频发布后候选文件仍存在；需人工检查")
+            elif final.exists():
+                # Recover only a completed same-volume rename backed by the durable
+                # validated identity, size, digest, and remote task identifiers.
+                self._assert_owned_download_file(final, run_dir, transaction)
+            else:
+                raise WorkflowError("已验证候选与正式视频均不存在；保留事务并需人工处理")
+            transaction.update({"status": "published", "final": final.name})
+            metadata.update({"stage": "complete", "download_transaction": transaction})
+            self._write_metadata(run_dir, metadata)
+            state = "published"
+
+        if state != "published":
+            raise WorkflowError("下载事务状态不支持安全续查；候选文件已保留")
+        if candidate.exists() or not final.exists():
+            raise WorkflowError("正式视频发布状态与本地文件不一致；需人工处理")
+        self._assert_owned_download_file(final, run_dir, transaction)
+        report = metadata.get("video_report")
+        if not isinstance(report, Mapping) or report.get("validated") is not True:
+            raise WorkflowError("正式视频缺少已验证报告；未标记完成")
+        return self._update_run(run_dir, status=TaskStatus.COMPLETED)
+
+    def _download_paths(
+        self,
+        run_dir: Path,
+        sku: str,
+        transaction: Mapping[str, object],
+    ) -> tuple[Path, Path]:
+        candidate_name = transaction.get("candidate")
+        candidate_nonce = transaction.get("candidate_nonce")
+        final_name = transaction.get("planned_final")
+        if (
+            not isinstance(candidate_name, str)
+            or not isinstance(candidate_nonce, str)
+            or not _CANDIDATE_NONCE.fullmatch(candidate_nonce)
+            or candidate_name != self._candidate_name(sku, run_dir, candidate_nonce)
+            or final_name != f"{sku}_{run_dir.name}.mp4"
+        ):
+            raise WorkflowError("下载候选或正式路径不符合本任务目录约束")
+        candidate = run_dir / candidate_name
+        final = run_dir / str(final_name)
+        self._assert_download_path(candidate, run_dir)
+        self._assert_download_path(final, run_dir)
+        return candidate, final
+
+    def _new_candidate_identity(self, sku: str, run_dir: Path) -> tuple[str, str]:
+        nonce = uuid.uuid4().hex
+        return nonce, self._candidate_name(sku, run_dir, nonce)
+
+    def _candidate_name(self, sku: str, run_dir: Path, nonce: str) -> str:
+        if not _CANDIDATE_NONCE.fullmatch(nonce):
+            raise WorkflowError("下载候选随机编号无效")
+        final_name = f"{sku}_{run_dir.name}.mp4"
+        token_length = min(_CANDIDATE_TOKEN_HEX_LENGTH, len(final_name) - len(".c-.mp4"))
+        if token_length < 14:
+            raise WorkflowError("款号路径无法安全容纳下载候选编号")
+        return f".c-{nonce[:token_length]}.mp4"
+
+    def _assert_task4_temporary_path_budget(self, candidate: Path) -> None:
+        if os.name != "nt":
+            return
+        # Task 4 uses mkstemp(prefix=f".{target.name}.", suffix=".download");
+        # tempfile currently appends eight random characters to that name.
+        temporary_name = (
+            f".{candidate.name}.{'x' * _TASK4_TEMP_RANDOM_LENGTH}.download"
+        )
+        temporary_path = Path(os.path.abspath(candidate.parent / temporary_name))
+        if len(str(temporary_path)) > _WINDOWS_MAX_PATH:
             raise WorkflowError(
-                f"下载或校验失败（{type(exc).__name__}）；可用只读续查继续"
-            ) from None
-        except Exception as exc:
-            metadata.update({"stage": "download", "last_error_type": type(exc).__name__})
-            self._write_metadata(run.run_dir, metadata)
-            raise WorkflowError(f"下载或校验失败（{type(exc).__name__}）；可用只读续查继续") from None
+                "本地视频输出路径过长，尚未开始下载；请缩短项目路径后重新续查"
+            )
+
+    def _replan_after_candidate_collision(
+        self,
+        run_dir: Path,
+        metadata: dict[str, object],
+        transaction: dict[str, object],
+        candidate: Path,
+        sku: str,
+    ) -> dict[str, object]:
+        _reject_reparse_components(candidate)
+        try:
+            metadata_stat = candidate.lstat()
+        except OSError:
+            raise WorkflowError("下载候选冲突后无法安全复核；已保留事务并停止") from None
+        if not stat.S_ISREG(metadata_stat.st_mode):
+            raise WorkflowError("下载候选冲突文件不是普通文件；已保留并停止")
+
+        collisions = transaction.get("candidate_collisions", [])
+        if not isinstance(collisions, list) or not all(
+            isinstance(name, str) for name in collisions
+        ):
+            raise WorkflowError("下载候选冲突历史无效；已停止")
+        collisions = list(collisions)
+        if candidate.name not in collisions:
+            collisions.append(candidate.name)
+        if len(collisions) >= _MAX_CANDIDATE_COLLISIONS:
+            raise WorkflowError("下载候选连续发生排他冲突；已保留文件并停止")
+
+        for _ in range(_MAX_CANDIDATE_COLLISIONS - len(collisions)):
+            nonce, name = self._new_candidate_identity(sku, run_dir)
+            if name in collisions or (run_dir / name).exists():
+                if name not in collisions:
+                    collisions.append(name)
+                if len(collisions) >= _MAX_CANDIDATE_COLLISIONS:
+                    raise WorkflowError(
+                        "下载候选连续发生排他冲突；已保留文件并停止"
+                    )
+                continue
+            replanned = dict(transaction)
+            replanned.update(
+                {
+                    "status": "planned",
+                    "candidate": name,
+                    "candidate_nonce": nonce,
+                    "candidate_collisions": collisions,
+                }
+            )
+            metadata.update(
+                {"stage": "download_planned", "download_transaction": replanned}
+            )
+            self._write_metadata(run_dir, metadata)
+            return replanned
+        raise WorkflowError("无法为下载候选生成新的排他编号；已保留所有冲突文件")
+
+    def _assert_download_path(self, path: Path, run_dir: Path) -> None:
+        _reject_reparse_components(path)
+        self._check_output_parent(path.parent)
+        try:
+            Path(path).resolve(strict=False).relative_to(run_dir.resolve(strict=True))
+        except (OSError, ValueError):
+            raise WorkflowError("下载路径逃逸出当前任务目录") from None
+
+    def _verify_download_transaction_identity(
+        self,
+        run: RunRecord,
+        remote: RemoteVideo,
+        transaction: Mapping[str, object],
+    ) -> None:
+        task_id = self._safe_remote_identifier(run.video_task_id or remote.task_id)
+        if task_id is None or transaction.get("video_task_id") != task_id:
+            raise WorkflowError("下载事务与本地视频 task_id 不一致，禁止认领")
+        if transaction.get("video_external_id") != run.video_external_id:
+            raise WorkflowError("下载事务与本地 video external_task_id 不一致，禁止认领")
+
+    def _assert_owned_download_file(
+        self,
+        path: Path,
+        run_dir: Path,
+        transaction: Mapping[str, object],
+    ) -> None:
+        self._assert_download_path(path, run_dir)
+        self._assert_regular_output(path, run_dir)
+        identity = transaction.get("file_identity")
+        if not isinstance(identity, Mapping):
+            raise WorkflowError("候选/正式视频缺少持久归属证明；已保留文件并停止")
+        candidate_stat = path.lstat()
+        if (
+            identity.get("device") != int(candidate_stat.st_dev)
+            or identity.get("inode") != int(candidate_stat.st_ino)
+            or transaction.get("size_bytes") != int(candidate_stat.st_size)
+            or transaction.get("sha256") != _sha256_file(path)
+        ):
+            raise WorkflowError("候选/正式视频身份或 SHA 与持久归属证明不符；已保留文件")
+
+    def _publish_video_candidate(self, candidate: Path, final: Path) -> None:
+        _reject_reparse_components(candidate)
+        _reject_reparse_components(final)
+        if final.exists():
+            raise FileExistsError(final.name)
+        if os.name == "nt":
+            os.rename(candidate, final)
+        else:
+            os.link(candidate, final)
+            candidate.unlink()
 
     def _validate_video(self, path: Path) -> object:
         if self.validator is None:
-            # Task 6 supplies the decoder/geometry validator. Task 5 still verifies
-            # that a nonempty regular file was downloaded and records its digest.
-            return {"nonempty_regular_file": True, "media_decode": "pending Task 6"}
+            raise WorkflowError("等待真实视频校验器；未通过真实视频校验，候选文件已保留")
         try:
             if callable(self.validator):
                 value = self.validator(path)
@@ -622,14 +1005,36 @@ class Workflow:
                 if not callable(validate):
                     raise TypeError("validator must be callable")
                 value = validate(path)
-        except Exception as exc:
-            raise WorkflowError(f"本地视频校验失败（{type(exc).__name__}）") from None
-        if value is False:
-            raise WorkflowError("本地视频校验失败")
+        except WorkflowError:
+            raise
+        except Exception:
+            raise WorkflowError("未通过真实视频校验，验证器执行失败；候选文件已保留") from None
         try:
-            return _json_safe_value(value)
+            if isinstance(value, Mapping):
+                report = dict(value)
+            elif is_dataclass(value) and not isinstance(value, type):
+                report = asdict(value)
+            elif hasattr(value, "ok") and hasattr(value, "errors"):
+                report = dict(vars(value)) if hasattr(value, "__dict__") else {}
+                report.setdefault("ok", getattr(value, "ok"))
+                report.setdefault("errors", getattr(value, "errors"))
+            else:
+                raise WorkflowError("等待真实视频校验：验证器返回结构未知，候选文件已保留")
+            ok = report.get("ok")
+            errors = report.get("errors")
+            if ok is not True or not isinstance(errors, (list, tuple)) or errors:
+                raise WorkflowError("未通过真实视频校验；候选文件已保留，可在校验器可用后续查")
+            if any(not isinstance(error, str) for error in errors):
+                raise WorkflowError("等待真实视频校验：错误列表结构无效，候选文件已保留")
+            _assert_no_sensitive_content(report)
+            safe_report = _json_safe_value(report)
+            if not isinstance(safe_report, dict):
+                raise WorkflowError("等待真实视频校验：校验报告结构无效，候选文件已保留")
+            return safe_report
+        except WorkflowError:
+            raise
         except (TypeError, ValueError, OverflowError):
-            raise WorkflowError("视频校验器返回了无法安全保存的数据") from None
+            raise WorkflowError("等待真实视频校验：校验报告无法安全保存，候选文件已保留") from None
 
     def _query_video_external(
         self, run: RunRecord, external_id: str, *, unknown_outcome: bool = False
@@ -646,7 +1051,10 @@ class Workflow:
                     "可灵未找到该 external_task_id；为避免重复付费，请人工处理，不会再次提交"
                 ) from None
             raise WorkflowError("无法安全查询可灵视频任务；保留 external_task_id 供后续续查") from None
-        return self._as_video(remote)
+        result = self._as_video(remote)
+        if result.external_task_id != external_id:
+            raise WorkflowError("可灵视频查询编号与本地 external_task_id 不一致，已停止恢复")
+        return result
 
     def _query_video_task(self, run: RunRecord, task_id: str) -> RemoteVideo:
         try:
@@ -803,6 +1211,70 @@ class Workflow:
             raise WorkflowError("款号参考图自分析后发生变化，请重新离线分析并确认")
         return prepared
 
+    def _verify_reference_video_sources(self, metadata: Mapping[str, object]) -> None:
+        source = self.paths.root / "01效果参考视频"
+        snapshot = self._snapshot_reference_videos(source)
+        manifest = metadata.get("video_manifest")
+        if not isinstance(manifest, Mapping):
+            raise WorkflowError("参考视频分析记录缺失，请重新离线分析并确认")
+        self._verify_video_manifest(manifest, snapshot, source)
+
+    def _snapshot_reference_videos(self, directory: Path) -> list[dict[str, str]]:
+        self._require_safe_source_directory(directory, "效果参考视频")
+        self._check_source_children(directory)
+        paths = self._reference_videos(directory)
+        snapshot: list[dict[str, str]] = []
+        for path in paths:
+            self._assert_regular_file(path)
+            try:
+                before = path.stat()
+                digest = _sha256_file_stable(path)
+                after = path.stat()
+            except (OSError, WorkflowError):
+                raise WorkflowError("参考视频不可读取或读取期间发生变化，请重新离线分析并确认") from None
+            if _stat_identity(before) != _stat_identity(after):
+                raise WorkflowError("参考视频在校验期间发生变化，请重新离线分析并确认")
+            snapshot.append({"name": path.name, "sha256": digest})
+        if not snapshot:
+            raise WorkflowError("参考视频集合为空，请重新离线分析并确认")
+        return snapshot
+
+    def _verify_video_manifest(
+        self,
+        manifest: Mapping[str, object],
+        current: Sequence[Mapping[str, str]],
+        source_dir: Path,
+    ) -> None:
+        rows = manifest.get("videos")
+        if manifest.get("status") != "ready" or not isinstance(rows, list):
+            raise WorkflowError("参考视频未全部成功分析，请重新离线分析并确认")
+        expected: list[dict[str, str]] = []
+        resolved_root = source_dir.resolve(strict=True)
+        for row in rows:
+            if not isinstance(row, Mapping) or row.get("status") != "success":
+                raise WorkflowError("参考视频分析记录不完整，请重新离线分析并确认")
+            saved_path = row.get("path")
+            digest = row.get("sha256")
+            if not isinstance(saved_path, str) or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise WorkflowError("参考视频分析记录缺少文件名或 SHA-256，请重新离线分析并确认")
+            path = Path(saved_path)
+            if path.is_absolute():
+                try:
+                    if path.parent.resolve(strict=False) != resolved_root:
+                        raise WorkflowError("参考视频分析路径不属于原始视频目录")
+                except OSError:
+                    raise WorkflowError("参考视频分析路径无效，请重新离线分析并确认") from None
+                name = path.name
+            else:
+                if len(path.parts) != 1 or path.name in {"", ".", ".."}:
+                    raise WorkflowError("参考视频分析路径无效，请重新离线分析并确认")
+                name = path.name
+            expected.append({"name": name, "sha256": digest})
+        expected.sort(key=lambda item: (item["name"].casefold(), item["name"]))
+        observed = [dict(item) for item in current]
+        if expected != observed:
+            raise WorkflowError("阶段 A 后参考视频新增、删除、改名或内容变化，请重新离线分析并确认")
+
     def _verify_saved_prompt(self, run: RunRecord, metadata: dict[str, object]) -> None:
         if metadata.get("sku") != run.sku or metadata.get("stage") != "waiting_approval":
             raise ApprovalError("任务不是完整的待确认记录")
@@ -815,6 +1287,9 @@ class Workflow:
             run.prompt_sha256, expected_sha
         ):
             raise ApprovalError("提示词版本不一致，请重新显示并确认")
+        saved_sha = metadata.get("prompt_sha256")
+        if not isinstance(saved_sha, str) or not hmac.compare_digest(saved_sha, expected_sha):
+            raise ApprovalError("本地提示词 SHA 与确认记录不一致，请重新分析并确认")
 
     def _render_saved_prompt(self, run: RunRecord, metadata: dict[str, object]) -> str:
         analysis = metadata.get("analysis")
@@ -1088,6 +1563,7 @@ class Workflow:
         *,
         create: bool = False,
     ) -> None:
+        _assert_no_sensitive_content(value)
         path = run_dir / _METADATA_NAME
         encoded = _json_bytes(value)
         if create:
@@ -1097,6 +1573,15 @@ class Workflow:
 
     def _write_exclusive(self, path: Path, payload: bytes) -> None:
         self._write_exclusive_group(((Path(path), payload),))
+
+    def _assert_exclusive_compatible(self, path: Path, payload: bytes) -> None:
+        path = Path(path)
+        self._check_output_parent(path.parent)
+        _reject_reparse_components(path)
+        if path.exists():
+            self._assert_regular_file(path)
+            if not _same_file_bytes(path, payload):
+                raise WorkflowError(f"现有输出已存在且内容不同，已保留原文件：{path.name}")
 
     def _write_exclusive_group(self, outputs: Sequence[tuple[Path, bytes]]) -> None:
         reusable: set[Path] = set()
@@ -1398,6 +1883,7 @@ def _reject_reparse_components(path: Path) -> None:
 
 def _json_bytes(value: object) -> bytes:
     _validate_json_shape(value)
+    _assert_no_sensitive_content(value)
     try:
         rendered = json.dumps(
             value,
@@ -1455,6 +1941,7 @@ def _validate_json_shape(value: object) -> None:
 
 
 def _render_analysis_markdown(analysis: Mapping[str, object]) -> str:
+    _assert_no_sensitive_content(analysis)
     try:
         encoded = json.dumps(
             analysis,
@@ -1489,7 +1976,28 @@ def _find_sensitive(value: str) -> bool:
         or _URL_PATTERN.search(value)
         or _BASE64_PATTERN.search(value)
         or _KEY_PATTERN.search(value)
+        or _AK_SK_VALUE_PATTERN.search(value)
     )
+
+
+def _assert_no_sensitive_content(value: object) -> None:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise WorkflowError("结构化内容字段名必须是文本")
+            normalized = re.sub(r"[^a-z0-9]", "", key.casefold())
+            if any(fragment in normalized for fragment in _SENSITIVE_FIELD_FRAGMENTS):
+                raise WorkflowError("内容包含禁止保存的敏感字段")
+            _assert_no_sensitive_content(item)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _assert_no_sensitive_content(item)
+        return
+    if isinstance(value, str) and _find_sensitive(value):
+        raise WorkflowError("内容包含禁止保存的凭据、令牌、Base64 或下载链接")
+    if hasattr(value, "__dict__") and not isinstance(value, type):
+        _assert_no_sensitive_content(vars(value))
 
 
 def _safe_identifier(value: object) -> str | None:
@@ -1521,6 +2029,33 @@ def _sha256_file(path: Path) -> str:
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _stat_identity(metadata: os.stat_result) -> tuple[int, int, int, int]:
+    return (
+        int(metadata.st_dev),
+        int(metadata.st_ino),
+        int(metadata.st_size),
+        int(metadata.st_mtime_ns),
+    )
+
+
+def _sha256_file_stable(path: Path) -> str:
+    digest = hashlib.sha256()
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise WorkflowError("参考视频必须是普通文件")
+    with path.open("rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if _stat_identity(before) != _stat_identity(opened):
+            raise WorkflowError("参考视频在打开期间发生变化")
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+        after_open = os.fstat(stream.fileno())
+    after_path = path.lstat()
+    if _stat_identity(before) != _stat_identity(after_open) or _stat_identity(before) != _stat_identity(after_path):
+        raise WorkflowError("参考视频在读取期间发生变化")
     return digest.hexdigest()
 
 

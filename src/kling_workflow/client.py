@@ -60,6 +60,13 @@ class KlingError(RuntimeError):
         super().__init__(message)
 
 
+class DownloadTargetExists(KlingError):
+    """The approved local download target already exists; no remote retry is needed."""
+
+    def __init__(self) -> None:
+        super().__init__("下载目标文件已存在，已保留原文件")
+
+
 class NetworkUnknownOutcome(KlingError):
     """A create POST may have reached Kling; callers must query before resuming."""
 
@@ -423,8 +430,6 @@ class KlingClient:
                 _safe_unlink_owned_temp(temporary_path, temporary_identity, snapshot)
                 temporary_path = None
             return target
-        except FileExistsError:
-            raise KlingError("下载目标文件已存在，已保留原文件") from None
         except KlingError:
             raise
         except httpx.HTTPError as exc:
@@ -917,7 +922,7 @@ def _reject_existing_download_target(target: Path) -> None:
         return
     except OSError:
         raise KlingError("无法安全检查下载目标") from None
-    raise KlingError("下载目标文件已存在，已保留原文件")
+    raise DownloadTargetExists()
 
 
 def _publish_temp_exclusive(temporary_path: Path, target: Path) -> None:
@@ -929,7 +934,7 @@ def _publish_temp_exclusive(temporary_path: Path, target: Path) -> None:
             # A hard-link creation is atomic and never replaces an existing destination.
             os.link(temporary_path, target)
     except FileExistsError:
-        raise KlingError("下载目标文件已存在，已保留原文件") from None
+        raise DownloadTargetExists() from None
 
 
 def _file_identity(path: str | Path) -> tuple[int, int]:

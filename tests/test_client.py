@@ -4,6 +4,7 @@ import base64
 import ipaddress
 import json
 import logging
+import os
 import threading
 from pathlib import Path
 
@@ -11,9 +12,11 @@ import httpx
 import httpcore
 import pytest
 
+import kling_workflow.client as kling_client_module
 from kling_workflow.assets import PreparedAssets, PreparedImage
 from kling_workflow.client import (
     BASE_URL,
+    DownloadTargetExists,
     KlingClient,
     KlingError,
     NetworkUnknownOutcome,
@@ -1053,6 +1056,69 @@ def test_download_requires_explicit_allowed_root_and_rejects_outside_destination
 
     assert requests == []
     assert resolved_hosts == []
+    http.close()
+
+
+def test_download_preexisting_target_has_specific_safe_collision_type(tmp_path):
+    allowed_root = tmp_path / "allowed"
+    allowed_root.mkdir()
+    target = allowed_root / "candidate.mp4"
+    target.write_bytes(b"preserve me")
+    requests: list[httpx.Request] = []
+    resolved_hosts: list[str] = []
+    http = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda request: requests.append(request) or httpx.Response(200, content=b"x", request=request)
+        )
+    )
+    client = KlingClient(
+        BASE_URL,
+        token_provider=lambda: "unused",
+        api_transport=http._transport,
+        download_transport=http._transport,
+        host_resolver=lambda host: resolved_hosts.append(host) or ["93.184.216.34"],
+    )
+
+    with pytest.raises(DownloadTargetExists):
+        client.download("https://cdn.example.org/video.mp4", target, allowed_root=allowed_root)
+
+    assert target.read_bytes() == b"preserve me"
+    assert requests == []
+    assert resolved_hosts == []
+    http.close()
+
+
+def test_download_publish_race_has_specific_collision_type(tmp_path, monkeypatch):
+    allowed_root = tmp_path / "allowed"
+    allowed_root.mkdir()
+    target = allowed_root / "candidate.mp4"
+    requests: list[httpx.Request] = []
+    http = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda request: requests.append(request) or httpx.Response(200, content=b"downloaded", request=request)
+        )
+    )
+    client = KlingClient(
+        BASE_URL,
+        token_provider=lambda: "unused",
+        api_transport=http._transport,
+        download_transport=http._transport,
+        host_resolver=lambda _host: ["93.184.216.34"],
+    )
+
+    def race_at_publish(temporary_path, destination):
+        destination.write_bytes(b"unowned collision evidence")
+        raise FileExistsError("simulated exclusive publish collision")
+
+    publish_operation = "rename" if os.name == "nt" else "link"
+    monkeypatch.setattr(kling_client_module.os, publish_operation, race_at_publish)
+    with pytest.raises(DownloadTargetExists):
+        client.download(
+            "https://cdn.example.org/video.mp4", target, allowed_root=allowed_root
+        )
+
+    assert len(requests) == 1
+    assert target.read_bytes() == b"unowned collision evidence"
     http.close()
 
 

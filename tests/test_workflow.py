@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import os
 import stat
 import threading
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import httpx
 from PIL import Image
 
 from kling_workflow.assets import PreparedAssets
-from kling_workflow.client import NetworkUnknownOutcome, RemoteElement, RemoteTask, RemoteVideo
+from kling_workflow.client import DownloadTargetExists, KlingClient, NetworkUnknownOutcome, RemoteElement, RemoteTask, RemoteVideo
 from kling_workflow.models import ProjectPaths, RunRecord, ShotPlan, TaskStatus
 from kling_workflow.prompting import GARMENT_PROTECTION_SUFFIX
 from kling_workflow.task_store import TaskStore
@@ -68,7 +72,7 @@ class FakeValidator:
 
     def __call__(self, path: Path):
         self.paths.append(Path(path))
-        return {"valid": True, "duration_seconds": 8.0, "aspect_ratio": "9:16"}
+        return {"ok": True, "errors": [], "duration_seconds": 8.0, "aspect_ratio": "9:16"}
 
 
 class FakeClient:
@@ -116,7 +120,8 @@ class FakeClient:
 
     def query_element(self, task_id: str | None = None, external_task_id: str | None = None):
         self.query_element_calls.append((task_id, external_task_id))
-        return self.element_query_response
+        result = self.element_query_response
+        return replace(result, external_task_id=external_task_id) if external_task_id and not result.external_task_id else result
 
     def create_video(self, payload):
         self.create_video_calls.append(dict(payload))
@@ -130,8 +135,10 @@ class FakeClient:
     def query_video(self, task_id: str | None = None, external_task_id: str | None = None):
         self.query_video_calls.append((task_id, external_task_id))
         if self.on_query_video:
-            return self.on_query_video(task_id, external_task_id)
-        return self.video_query_response
+            result = self.on_query_video(task_id, external_task_id)
+        else:
+            result = self.video_query_response
+        return replace(result, external_task_id=external_task_id) if external_task_id and not result.external_task_id else result
 
     def query_video_by_external_id(self, external_task_id: str):
         self.query_video_external_calls.append(external_task_id)
@@ -169,7 +176,7 @@ def project(tmp_path):
             VideoMetadata(
                 path=Path(video_path),
                 status="success",
-                sha256="a" * 64,
+                sha256=hashlib.sha256(Path(video_path).read_bytes()).hexdigest(),
                 backend_name="offline-fixture",
                 frame_count=2,
                 fps=1.0,
@@ -207,6 +214,29 @@ def project(tmp_path):
     )
 
 
+PAID_REQUEST_CRASHES = [
+    ("record_approved", 0, 0),
+    ("metadata_approved", 0, 0),
+    ("record_element_submitting", 0, 0),
+    ("metadata_element_submitting", 0, 0),
+    ("element_post_accepted", 1, 0),
+    ("before_element_task", 1, 0),
+    ("record_element_task", 1, 0),
+    ("metadata_element_processing", 1, 0),
+    ("metadata_element_ready", 1, 0),
+    ("record_video_submitting", 1, 0),
+    ("metadata_video_submitting", 1, 0),
+    ("video_post_accepted", 1, 1),
+    ("before_video_task", 1, 1),
+    ("record_video_task", 1, 1),
+    ("metadata_video_processing", 1, 1),
+    ("metadata_download_planned", 1, 1),
+    ("download_published", 1, 1),
+    ("report_published", 1, 1),
+    ("metadata_complete", 1, 1),
+]
+
+
 def valid_shots(duration: int = 10):
     return [
         ShotPlan(
@@ -226,6 +256,115 @@ def prepare_waiting(project):
         valid_shots(),
     )
     return run_dir
+
+
+@pytest.mark.parametrize("boundary,element_posts,video_posts", PAID_REQUEST_CRASHES)
+def test_all_paid_request_crash_windows_resume_without_a_second_post(
+    project, monkeypatch, boundary, element_posts, video_posts
+):
+    run_dir = prepare_waiting(project)
+    project.client.attach_run(run_dir)
+    hit = {"value": False}
+
+    def checkpoint(name):
+        if name == boundary and not hit["value"]:
+            hit["value"] = True
+            raise SimulatedCrash()
+
+    original_update = project.store.update
+
+    def update(path, **changes):
+        if changes.get("element_task_id"):
+            checkpoint("before_element_task")
+        if changes.get("video_task_id"):
+            checkpoint("before_video_task")
+        result = original_update(path, **changes)
+        status = changes.get("status")
+        for expected, name in (
+            (TaskStatus.APPROVED, "record_approved"),
+            (TaskStatus.ELEMENT_SUBMITTING, "record_element_submitting"),
+            (TaskStatus.VIDEO_SUBMITTING, "record_video_submitting"),
+        ):
+            if status is expected:
+                checkpoint(name)
+        if changes.get("element_task_id"):
+            checkpoint("record_element_task")
+        if changes.get("video_task_id"):
+            checkpoint("record_video_task")
+        return result
+
+    original_metadata = project.workflow._write_metadata
+
+    def metadata(path, value, **kwargs):
+        original_metadata(path, value, **kwargs)
+        checkpoint("metadata_" + str(value.get("stage", "")))
+
+    original_exclusive = project.workflow._write_exclusive
+
+    def exclusive(path, payload):
+        original_exclusive(path, payload)
+        if Path(path).name == "视频校验.json":
+            checkpoint("report_published")
+
+    def element_post(_prepared, _sku, external_id):
+        checkpoint("element_post_accepted")
+        return RemoteTask("element-task", "submitted", external_task_id=external_id)
+
+    def video_post(payload):
+        checkpoint("video_post_accepted")
+        return RemoteTask(
+            "video-task", "submitted", external_task_id=payload["external_task_id"]
+        )
+
+    def download(url, target, root):
+        with Path(target).open("xb") as stream:
+            stream.write(project.client.download_payload)
+        checkpoint("download_published")
+        return Path(target)
+
+    monkeypatch.setattr(project.store, "update", update)
+    monkeypatch.setattr(project.workflow, "_write_metadata", metadata)
+    monkeypatch.setattr(project.workflow, "_write_exclusive", exclusive)
+    project.client.on_create_element = element_post
+    project.client.on_create_video = video_post
+    project.client.on_download = download
+
+    with pytest.raises(SimulatedCrash):
+        project.workflow.generate(
+            "KF1", project.store.load(run_dir).prompt_sha256, paid_confirmation=True
+        )
+
+    assert hit["value"]
+    assert (len(project.client.create_element_calls), len(project.client.create_video_calls)) == (
+        element_posts,
+        video_posts,
+    )
+    monkeypatch.undo()
+    project.client.on_create_element = None
+    project.client.on_create_video = None
+    project.client.on_download = None
+
+    fresh = Workflow(
+        project.paths,
+        store=project.store,
+        credential_store=project.creds,
+        client=project.client,
+        clock=project.clock,
+        ids=FakeIds(),
+        validator=project.validator,
+        video_analyzer=project.workflow.video_analyzer,
+    )
+    with pytest.raises(ApprovalError):
+        fresh.generate("KF1", project.store.load(run_dir).prompt_sha256, paid_confirmation=True)
+    for _ in range(2):
+        try:
+            fresh.resume("KF1")
+        except WorkflowError:
+            pass
+    assert (len(project.client.create_element_calls), len(project.client.create_video_calls)) == (
+        element_posts,
+        video_posts,
+    )
 
 
 def test_prepare_is_offline_and_never_reads_credentials(project):
@@ -608,10 +747,17 @@ def test_interrupted_poll_can_resume_with_get_only(project):
 def test_interrupted_download_recovery_validates_existing_file_without_redownload(project):
     run_dir = prepare_waiting(project)
     project.client.attach_run(run_dir)
-    project.client.on_download = lambda url, target, root: (
-        target.write_bytes(b"complete before crash"),
-        (_ for _ in ()).throw(SimulatedCrash()),
-    )[1]
+    original_write = project.workflow._write_metadata
+    crashed = {"done": False}
+
+    def crash_after_download_ownership(path, value, **kwargs):
+        original_write(path, value, **kwargs)
+        transaction = value.get("download_transaction")
+        if not crashed["done"] and isinstance(transaction, dict) and transaction.get("status") == "downloaded":
+            crashed["done"] = True
+            raise SimulatedCrash()
+
+    project.workflow._write_metadata = crash_after_download_ownership
 
     with pytest.raises(SimulatedCrash):
         project.workflow.generate(
@@ -619,7 +765,7 @@ def test_interrupted_download_recovery_validates_existing_file_without_redownloa
         )
 
     assert project.store.load(run_dir).status is TaskStatus.DOWNLOADING
-    project.client.on_download = None
+    project.workflow._write_metadata = original_write
     project.workflow.resume("KF1")
 
     assert len(project.client.download_calls) == 1
@@ -871,7 +1017,7 @@ def test_validation_crash_resumes_with_get_and_existing_download_only(project):
         calls["count"] += 1
         if calls["count"] == 1:
             raise SimulatedCrash()
-        return {"valid": True, "duration_seconds": 8.0}
+        return {"ok": True, "errors": [], "duration_seconds": 8.0}
 
     project.workflow.validator = crash_once
     with pytest.raises(SimulatedCrash):
@@ -887,3 +1033,426 @@ def test_validation_crash_resumes_with_get_and_existing_download_only(project):
     assert len(project.client.download_calls) == 1
     assert calls["count"] == 2
     assert project.store.load(run_dir).status is TaskStatus.COMPLETED
+
+
+@pytest.mark.parametrize(
+    "validator",
+    [
+        None,
+        lambda path: {"valid": True, "duration_seconds": 8.0},
+        lambda path: {"ok": False, "errors": ["offline decode failure"]},
+        lambda path: {"ok": True, "errors": ["offline decode failure"]},
+        lambda path: SimpleNamespace(ok=False, errors=["offline decode failure"]),
+        lambda path: SimpleNamespace(ok=True),
+    ],
+    ids=["missing", "unknown-shape", "mapping-not-ok", "mapping-errors", "task6-negative", "task6-missing-errors"],
+)
+def test_video_validation_requires_explicit_success_contract(project, validator):
+    run_dir = prepare_waiting(project)
+    project.workflow.validator = validator
+    final = run_dir / f"KF1_{run_dir.name}.mp4"
+
+    with pytest.raises(WorkflowError, match="等待真实视频校验|未通过真实视频校验"):
+        project.workflow.generate(
+            "KF1", project.store.load(run_dir).prompt_sha256, paid_confirmation=True
+        )
+
+    transaction = project.workflow._read_metadata(run_dir).get("download_transaction")
+    assert transaction["status"] == "downloaded"
+    assert list(run_dir.glob(".c-*.mp4")), "Failed validation evidence must remain in the run"
+    assert not final.exists(), "Unvalidated media must never be published under its formal filename"
+    assert project.store.load(run_dir).status is TaskStatus.DOWNLOADING
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "https://media.example.invalid/clip.mp4?signature=OFFLINE_ONLY",
+        "Bearer REVIEW_ONLY",
+        "Q" * 96,
+    ],
+    ids=["signed-url", "bearer", "base64-like"],
+)
+def test_sensitive_shots_are_rejected_before_any_markdown_publish(project, bad):
+    run_dir = project.workflow.prepare("KF1")
+    before_metadata = (run_dir / "workflow.json").read_bytes()
+
+    with pytest.raises(WorkflowError):
+        project.workflow.save_prompt(run_dir, {"动作": "站立"}, valid_shots(9)[:-1] + [
+            ShotPlan(1, 9, f"<<<element_1>>> 正面展示。{GARMENT_PROTECTION_SUFFIX} {bad}")
+        ])
+
+    assert not (run_dir / "动作分镜分析.md").exists()
+    assert not (run_dir / "可灵提示词.md").exists()
+    assert (run_dir / "workflow.json").read_bytes() == before_metadata
+    assert project.store.load(run_dir).status is TaskStatus.ANALYZING
+
+
+@pytest.mark.parametrize("field", ["access-key", "secret-key", "Authorization", "jwt-token"])
+def test_credential_named_analysis_fields_are_rejected_before_publish(project, field):
+    run_dir = project.workflow.prepare("KF1")
+
+    with pytest.raises(WorkflowError):
+        project.workflow.save_prompt(run_dir, {"nested": [{field: "REVIEW_PLACEHOLDER"}]}, valid_shots(9))
+
+    assert not list(run_dir.glob("*.md"))
+    assert project.store.load(run_dir).status is TaskStatus.ANALYZING
+
+
+@pytest.mark.parametrize("point", ["analysis_markdown", "prompt_markdown", "metadata", "record"])
+def test_save_prompt_recovers_after_each_persistent_write(project, monkeypatch, point):
+    run_dir = project.workflow.prepare("KF1")
+    analysis = {"动作顺序": "正面展示后转向侧面"}
+    shots = valid_shots(9)
+    if point in {"analysis_markdown", "prompt_markdown"}:
+        original_write = project.workflow._write_exclusive
+
+        def stop_after_markdown(path, payload):
+            original_write(path, payload)
+            if Path(path).name == ("动作分镜分析.md" if point == "analysis_markdown" else "可灵提示词.md"):
+                raise SimulatedCrash()
+
+        monkeypatch.setattr(project.workflow, "_write_exclusive", stop_after_markdown)
+    elif point == "metadata":
+        original_write = project.workflow._write_metadata
+
+        def stop_after_metadata(path, value, **kwargs):
+            original_write(path, value, **kwargs)
+            if value.get("stage") == "waiting_approval":
+                raise SimulatedCrash()
+
+        monkeypatch.setattr(project.workflow, "_write_metadata", stop_after_metadata)
+    else:
+        original_update = project.store.update
+
+        def stop_after_record(path, **changes):
+            result = original_update(path, **changes)
+            if changes.get("status") is TaskStatus.WAITING_APPROVAL:
+                raise SimulatedCrash()
+            return result
+
+        monkeypatch.setattr(project.store, "update", stop_after_record)
+
+    with pytest.raises(SimulatedCrash):
+        project.workflow.save_prompt(run_dir, analysis, shots)
+
+    monkeypatch.undo()
+    recovered = Workflow(
+        project.paths,
+        store=project.store,
+        credential_store=project.creds,
+        client=project.client,
+        clock=project.clock,
+        ids=FakeIds(),
+        validator=project.validator,
+        video_analyzer=project.workflow.video_analyzer,
+    ).save_prompt(run_dir, analysis, shots)
+    assert recovered.status is TaskStatus.WAITING_APPROVAL
+    assert recovered.prompt_sha256 == project.store.load(run_dir).prompt_sha256
+
+
+def test_save_prompt_retry_refuses_conflicting_recovery_content(project, monkeypatch):
+    run_dir = project.workflow.prepare("KF1")
+    original_write = project.workflow._write_metadata
+
+    def stop_after_metadata(path, value, **kwargs):
+        original_write(path, value, **kwargs)
+        if value.get("stage") == "waiting_approval":
+            raise SimulatedCrash()
+
+    monkeypatch.setattr(project.workflow, "_write_metadata", stop_after_metadata)
+    with pytest.raises(SimulatedCrash):
+        project.workflow.save_prompt(run_dir, {"动作": "原始内容"}, valid_shots(9))
+    monkeypatch.undo()
+    prompt_bytes = (run_dir / "可灵提示词.md").read_bytes()
+
+    with pytest.raises(WorkflowError, match="内容冲突|不会覆盖"):
+        project.workflow.save_prompt(run_dir, {"动作": "不同内容"}, valid_shots(8))
+
+    assert (run_dir / "可灵提示词.md").read_bytes() == prompt_bytes
+    assert project.store.load(run_dir).status is TaskStatus.ANALYZING
+
+
+@pytest.mark.parametrize("change", ["content", "added", "deleted", "renamed"])
+def test_reference_video_set_and_hash_are_rechecked_before_credentials(project, change):
+    run_dir = prepare_waiting(project)
+    video_dir = project.root / "01效果参考视频"
+    source = video_dir / "reference.mp4"
+    if change == "content":
+        source.write_bytes(b"changed after analysis")
+    elif change == "added":
+        (video_dir / "new-reference.mov").write_bytes(b"new reference")
+    elif change == "deleted":
+        source.unlink()
+    else:
+        source.rename(video_dir / "renamed.mp4")
+
+    with pytest.raises(WorkflowError, match="参考视频.*变化|重新离线分析"):
+        project.workflow.generate(
+            "KF1", project.store.load(run_dir).prompt_sha256, paid_confirmation=True
+        )
+
+    assert project.creds.read_count == 0
+    assert project.client.create_element_calls == []
+    assert project.client.create_video_calls == []
+
+
+def test_existing_video_identifiers_are_recovered_before_any_element_post(project):
+    run_dir = prepare_waiting(project)
+    external_id = "video-KF1-00000000-0000-4000-8000-000000000123"
+    project.store.update(run_dir, video_external_id=external_id)
+    project.client.video_query_response = RemoteVideo(
+        "prior-video-task",
+        "succeed",
+        external_task_id=external_id,
+        video_id="prior-result",
+        download_url="https://media.invalid/prior.mp4?signature=fake",
+    )
+
+    project.workflow.generate(
+        "KF1", project.store.load(run_dir).prompt_sha256, paid_confirmation=True
+    )
+
+    assert project.client.create_element_calls == []
+    assert project.client.create_video_calls == []
+    assert project.client.query_video_external_calls == [external_id]
+
+
+def test_real_task4_cached_element_contract_reuses_historical_external_id(project):
+    remote = {"element_external_id": None, "video_external_id": None}
+    requests = []
+
+    def api(request):
+        path = request.url.path
+        is_element = "advanced-custom-elements" in path
+        requests.append((request.method, path))
+        if request.method == "POST":
+            body = json.loads(request.content)
+            if is_element:
+                remote["element_external_id"] = body["external_task_id"]
+            else:
+                remote["video_external_id"] = body["external_task_id"]
+        ext = remote["element_external_id"] if is_element else remote["video_external_id"]
+        data = {
+            "task_id": "task4-element" if is_element else "task4-video",
+            "task_status": "submitted" if request.method == "POST" else "succeed",
+            "task_info": {"external_task_id": ext},
+        }
+        if request.method == "GET":
+            data["task_result"] = (
+                {"elements": [{"element_id": 87}]}
+                if is_element
+                else {"videos": [{"id": "task4-video-result", "url": "https://cdn.example.org/fake.mp4", "duration": "9"}]}
+            )
+        return httpx.Response(200, json={"code": 0, "request_id": "offline-request", "data": data})
+
+    client = KlingClient(
+        token_provider=lambda: "offline-fake-token",
+        api_transport=httpx.MockTransport(api),
+        download_transport=httpx.MockTransport(lambda request: httpx.Response(200, content=b"offline fake video")),
+        host_resolver=lambda host: ("93.184.216.34",),
+    )
+    try:
+        project.workflow.client = client
+        first = prepare_waiting(project)
+        project.workflow.generate("KF1", project.store.load(first).prompt_sha256, paid_confirmation=True)
+        project.clock.seconds += 1
+        second = prepare_waiting(project)
+        project.workflow.generate("KF1", project.store.load(second).prompt_sha256, paid_confirmation=True)
+    finally:
+        client.close()
+
+    element_posts = [path for method, path in requests if method == "POST" and "advanced-custom-elements" in path]
+    element_gets = [path for method, path in requests if method == "GET" and "advanced-custom-elements" in path]
+    assert len(element_posts) == 1
+    assert len(element_gets) >= 2
+
+
+def test_unowned_candidate_after_download_collision_is_never_adopted(project):
+    run_dir = prepare_waiting(project)
+    project.client.attach_run(run_dir)
+
+    def competing_writer(url, target, root):
+        target.write_bytes(b"unowned competing file")
+        raise FileExistsError("candidate already exists")
+
+    project.client.on_download = competing_writer
+    with pytest.raises(WorkflowError):
+        project.workflow.generate(
+            "KF1", project.store.load(run_dir).prompt_sha256, paid_confirmation=True
+        )
+    transaction = project.workflow._read_metadata(run_dir).get("download_transaction")
+    assert isinstance(transaction, dict), "The download plan must be persisted before the client writes"
+    candidate = run_dir / transaction["candidate"]
+    original = candidate.read_bytes()
+    project.client.on_download = None
+
+    with pytest.raises(WorkflowError, match="候选.*冲突|未拥有|归属"):
+        project.workflow.resume("KF1")
+
+    assert candidate.read_bytes() == original
+    assert not (run_dir / f"KF1_{run_dir.name}.mp4").exists()
+    assert project.store.load(run_dir).status is not TaskStatus.COMPLETED
+
+
+def test_download_plan_uses_short_candidate_name_and_persists_full_nonce(project, monkeypatch):
+    run_dir = prepare_waiting(project)
+    project.client.attach_run(run_dir)
+    hit = {"value": False}
+    original_write = project.workflow._write_metadata
+
+    def crash_after_plan(path, value, **kwargs):
+        original_write(path, value, **kwargs)
+        transaction = value.get("download_transaction")
+        if (
+            not hit["value"]
+            and isinstance(transaction, dict)
+            and transaction.get("status") == "planned"
+        ):
+            hit["value"] = True
+            raise SimulatedCrash()
+
+    monkeypatch.setattr(project.workflow, "_write_metadata", crash_after_plan)
+    with pytest.raises(SimulatedCrash):
+        project.workflow.generate(
+            "KF1", project.store.load(run_dir).prompt_sha256, paid_confirmation=True
+        )
+
+    transaction = project.workflow._read_metadata(run_dir)["download_transaction"]
+    final_name = f"KF1_{run_dir.name}.mp4"
+    assert transaction["candidate_nonce"] == transaction["candidate_nonce"].lower()
+    assert len(transaction["candidate_nonce"]) == 32
+    assert transaction["candidate"] == f".c-{transaction['candidate_nonce'][:16]}.mp4"
+    assert len(transaction["candidate"]) <= len(final_name)
+    assert project.client.download_calls == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Task 4 temporary-path budget")
+def test_overlong_task4_temporary_path_is_rejected_before_download(project, monkeypatch):
+    run_dir = prepare_waiting(project)
+    project.client.attach_run(run_dir)
+    actual_download_paths = project.workflow._download_paths
+
+    def overlong_download_paths(run_path, sku, transaction):
+        _, final = actual_download_paths(run_path, sku, transaction)
+        candidate_name = transaction["candidate"]
+        target_candidate_length = 255
+        parent_length = target_candidate_length - len(candidate_name) - 1
+        filler_length = parent_length - len(str(run_path)) - 1
+        assert filler_length > 0
+        candidate = run_path / ("x" * filler_length) / candidate_name
+        task4_temp = candidate.parent / f".{candidate.name}.{'x' * 8}.download"
+        assert len(str(candidate)) == target_candidate_length
+        assert len(str(task4_temp)) > 259
+        return candidate, final
+
+    monkeypatch.setattr(project.workflow, "_download_paths", overlong_download_paths)
+    with pytest.raises(WorkflowError, match="路径过长"):
+        project.workflow.generate(
+            "KF1", project.store.load(run_dir).prompt_sha256, paid_confirmation=True
+        )
+
+    assert project.client.download_calls == []
+
+
+def test_known_exclusive_candidate_collision_replans_and_retries_without_posts(project):
+    run_dir = prepare_waiting(project)
+    project.client.attach_run(run_dir)
+    collided = []
+
+    def collide_once(url, target, root):
+        if not collided:
+            target.write_bytes(b"unowned collision evidence")
+            collided.append(target)
+            raise DownloadTargetExists()
+        with target.open("xb") as stream:
+            stream.write(project.client.download_payload)
+        return target
+
+    project.client.on_download = collide_once
+    run = project.workflow.generate(
+        "KF1", project.store.load(run_dir).prompt_sha256, paid_confirmation=True
+    )
+
+    metadata = project.workflow._read_metadata(run_dir)
+    transaction = metadata["download_transaction"]
+    published_candidate_name = transaction["candidate"]
+    assert len(project.client.download_calls) == 2
+    assert published_candidate_name != collided[0].name
+    assert collided[0].read_bytes() == b"unowned collision evidence"
+    assert not (run_dir / published_candidate_name).exists()
+    assert run.status is TaskStatus.COMPLETED
+    assert len(project.client.create_element_calls) == 1
+    assert len(project.client.create_video_calls) == 1
+
+
+def test_candidate_collision_retries_are_bounded_and_never_repeat_posts(project):
+    run_dir = prepare_waiting(project)
+    project.client.attach_run(run_dir)
+    attempts = []
+
+    def always_collide(url, target, root):
+        target.write_bytes(b"preserved collision evidence")
+        attempts.append(target)
+        raise DownloadTargetExists()
+
+    project.client.on_download = always_collide
+    with pytest.raises(WorkflowError, match="连续发生排他冲突"):
+        project.workflow.generate(
+            "KF1", project.store.load(run_dir).prompt_sha256, paid_confirmation=True
+        )
+
+    assert len(attempts) == 8
+    assert len({path.name for path in attempts}) == len(attempts)
+    assert all(path.read_bytes() == b"preserved collision evidence" for path in attempts)
+    assert len(project.client.create_element_calls) == 1
+    assert len(project.client.create_video_calls) == 1
+
+
+@pytest.mark.parametrize("point", ["planned", "downloaded", "validated", "renamed", "published"])
+def test_download_transaction_crash_matrix_resumes_without_posts(project, monkeypatch, point):
+    run_dir = prepare_waiting(project)
+    project.client.attach_run(run_dir)
+    hit = {"value": False}
+    original_write = project.workflow._write_metadata
+
+    def crash_at_metadata(path, value, **kwargs):
+        original_write(path, value, **kwargs)
+        transaction = value.get("download_transaction")
+        if not hit["value"] and isinstance(transaction, dict) and transaction.get("status") == point:
+            hit["value"] = True
+            raise SimulatedCrash()
+
+    monkeypatch.setattr(project.workflow, "_write_metadata", crash_at_metadata)
+    if point == "renamed":
+        original_rename = os.rename
+
+        def crash_after_rename(source, destination, *args, **kwargs):
+            result = original_rename(source, destination, *args, **kwargs)
+            if (
+                not hit["value"]
+                and Path(source).name.startswith(".c-")
+                and Path(destination).name.endswith(".mp4")
+                and not Path(destination).name.startswith(".c-")
+            ):
+                hit["value"] = True
+                raise SimulatedCrash()
+            return result
+
+        monkeypatch.setattr(os, "rename", crash_after_rename)
+
+    with pytest.raises(SimulatedCrash):
+        project.workflow.generate(
+            "KF1", project.store.load(run_dir).prompt_sha256, paid_confirmation=True
+        )
+    assert hit["value"]
+    element_posts = len(project.client.create_element_calls)
+    video_posts = len(project.client.create_video_calls)
+    monkeypatch.undo()
+
+    project.workflow.resume("KF1")
+
+    assert len(project.client.create_element_calls) == element_posts
+    assert len(project.client.create_video_calls) == video_posts
+    assert project.store.load(run_dir).status is TaskStatus.COMPLETED
+    assert (run_dir / f"KF1_{run_dir.name}.mp4").is_file()

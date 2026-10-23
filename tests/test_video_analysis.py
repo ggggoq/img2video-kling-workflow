@@ -518,6 +518,51 @@ def test_snapshot_collision_never_overwrites_or_deletes_preexisting_staging_cont
     assert video.read_bytes() == original_bytes
 
 
+@pytest.mark.parametrize(
+    ("decoder_open", "expected_status"),
+    [(True, "success"), (False, "failed")],
+    ids=["analysis-success", "decoder-failure"],
+)
+def test_snapshot_cleanup_preserves_atomic_path_replacement(
+    tmp_path, decoder_open, expected_status
+):
+    video, original_bytes = make_video(tmp_path / "inputs" / "snapshot-replaced.mp4")
+    replacement_bytes = b"replacement marker must survive snapshot cleanup"
+    replacement_details = {}
+
+    def replace_snapshot(snapshot_path):
+        original_stat = snapshot_path.stat()
+        marker_path = snapshot_path.with_name("replacement-marker.tmp")
+        marker_path.write_bytes(replacement_bytes)
+        marker_stat = marker_path.stat()
+        video_analysis.os.replace(marker_path, snapshot_path)
+        replacement_details.update(
+            path=snapshot_path,
+            directory=snapshot_path.parent,
+            original_identity=(original_stat.st_dev, original_stat.st_ino),
+            replacement_identity=(marker_stat.st_dev, marker_stat.st_ino),
+        )
+        return FakeDecoder(
+            [solid_frame((30, 40, 50))] * 2,
+            opened=decoder_open,
+        )
+
+    manifest = extract_analysis_manifest(
+        [video], tmp_path / "run", replace_snapshot
+    )
+
+    assert manifest.videos[0].status == expected_status
+    assert replacement_details["original_identity"] != replacement_details[
+        "replacement_identity"
+    ]
+    assert replacement_details["path"].read_bytes() == replacement_bytes
+    assert replacement_details["directory"].is_dir()
+    assert list(replacement_details["directory"].iterdir()) == [
+        replacement_details["path"]
+    ]
+    assert video.read_bytes() == original_bytes
+
+
 def test_snapshot_stream_open_failure_closes_descriptor_and_removes_staging(
     tmp_path, monkeypatch
 ):
@@ -603,6 +648,39 @@ def test_source_permission_error_becomes_failed_row_without_losing_other_videos(
     assert manifest.videos[1].sha256 is None
     assert denied.read_bytes() == denied_bytes
     assert len(manifest.contact_sheets) == 1
+
+
+def test_native_samefile_permission_error_becomes_one_failed_row_and_keeps_success_sheet(
+    tmp_path, monkeypatch
+):
+    good, good_bytes = make_video(tmp_path / "inputs" / "good.mp4")
+    denied, denied_bytes = make_video(tmp_path / "inputs" / "denied-native-stat.mp4")
+    denied_path = str(denied.resolve())
+    original_samefile = video_analysis.os.path.samefile
+    decoder_inputs = []
+
+    def deny_native_samefile(first, second):
+        if denied_path in {str(first), str(second)}:
+            raise PermissionError("native stat denied by fixture")
+        return original_samefile(first, second)
+
+    monkeypatch.setattr(video_analysis.os.path, "samefile", deny_native_samefile)
+
+    def factory(snapshot_path):
+        decoder_inputs.append(snapshot_path.read_bytes())
+        return FakeDecoder([solid_frame((20, 30, 40))] * 2)
+
+    manifest = extract_analysis_manifest(
+        [good, denied], tmp_path / "run", factory
+    )
+
+    assert [video.status for video in manifest.videos] == ["success", "failed"]
+    assert str(denied) in manifest.videos[1].error
+    assert "无法比较" in manifest.videos[1].error
+    assert manifest.contact_sheets == [manifest.videos[0].contact_sheet]
+    assert manifest.contact_sheets[0].is_file()
+    assert decoder_inputs == [good_bytes]
+    assert denied.read_bytes() == denied_bytes
 
 
 def test_extract_manifest_reuses_identical_contact_sheet_without_replacing_it(tmp_path):

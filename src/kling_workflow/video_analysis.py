@@ -139,7 +139,7 @@ def extract_analysis_manifest(
     output_dir = Path(run_dir)
     _require_local_output_path(output_dir)
     local_sources = [source for source in sources if not _is_network_path(source)]
-    _validate_output_directory(output_dir, local_sources)
+    _validate_output_directory(output_dir, local_sources, check_source_identity=False)
     factory = decoder_factory or _opencv_decoder_factory
 
     metadata: list[VideoMetadata] = []
@@ -155,6 +155,7 @@ def extract_analysis_manifest(
             )
             continue
         try:
+            _validate_output_directory(output_dir, [source])
             record, sheet_bytes = _analyze_video(source, index, factory, output_dir)
         except VideoAnalysisError as exc:
             metadata.append(
@@ -181,7 +182,14 @@ def _analyze_video(
     decoder_factory: Callable[[Path], object],
     output_dir: Path,
 ) -> tuple[VideoMetadata, bytes | None]:
-    snapshot_path, source_hash, snapshot_directory, created_directories = (
+    (
+        snapshot_path,
+        source_hash,
+        snapshot_directory,
+        created_directories,
+        snapshot_identity,
+        snapshot_directory_identity,
+    ) = (
         _create_video_snapshot(path, output_dir)
     )
 
@@ -236,17 +244,25 @@ def _analyze_video(
                 decoder.release()
             except Exception:
                 pass
-        _cleanup_video_snapshot(snapshot_path, snapshot_directory, created_directories)
+        _cleanup_video_snapshot(
+            snapshot_path,
+            snapshot_directory,
+            created_directories,
+            snapshot_identity=snapshot_identity,
+            snapshot_directory_identity=snapshot_directory_identity,
+        )
 
 
 def _create_video_snapshot(
     path: Path, output_dir: Path
-) -> tuple[Path, str, Path, list[Path]]:
+) -> tuple[Path, str, Path, list[Path], tuple[int, int], tuple[int, int]]:
     """Copy and hash a source once into an exclusive task-owned staging directory."""
     created_directories: list[Path] = []
     snapshot_directory: Path | None = None
     snapshot_path: Path | None = None
     snapshot_owned = False
+    snapshot_identity: tuple[int, int] | None = None
+    snapshot_directory_identity: tuple[int, int] | None = None
     succeeded = False
     try:
         path_metadata = path.stat()
@@ -268,6 +284,13 @@ def _create_video_snapshot(
                 tempfile.mkdtemp(prefix=".video-snapshot-", dir=output_dir)
             )
             _require_local_output_path(snapshot_directory)
+            directory_metadata = snapshot_directory.lstat()
+            if not stat.S_ISDIR(directory_metadata.st_mode):
+                raise VideoAnalysisError(f"无法创建私有参考视频快照目录：{path}")
+            snapshot_directory_identity = (
+                directory_metadata.st_dev,
+                directory_metadata.st_ino,
+            )
             snapshot_path = snapshot_directory / f"snapshot{path.suffix.lower()}"
             descriptor = os.open(
                 snapshot_path,
@@ -275,6 +298,17 @@ def _create_video_snapshot(
                 0o600,
             )
             snapshot_owned = True
+            try:
+                file_metadata = os.fstat(descriptor)
+                if not stat.S_ISREG(file_metadata.st_mode):
+                    raise VideoAnalysisError(f"参考视频安全快照不是普通文件：{path}")
+                snapshot_identity = (file_metadata.st_dev, file_metadata.st_ino)
+            except Exception:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+                raise
             digest = hashlib.sha256()
             try:
                 snapshot_stream = os.fdopen(descriptor, "wb")
@@ -293,7 +327,14 @@ def _create_video_snapshot(
                     snapshot_stream.write(chunk)
                 snapshot_stream.flush()
                 os.fsync(snapshot_stream.fileno())
-            result = snapshot_path, digest.hexdigest(), snapshot_directory, created_directories
+            result = (
+                snapshot_path,
+                digest.hexdigest(),
+                snapshot_directory,
+                created_directories,
+                snapshot_identity,
+                snapshot_directory_identity,
+            )
             succeeded = True
             return result
     except VideoAnalysisError:
@@ -306,6 +347,8 @@ def _create_video_snapshot(
                 snapshot_path,
                 snapshot_directory,
                 created_directories,
+                snapshot_identity=snapshot_identity,
+                snapshot_directory_identity=snapshot_directory_identity,
                 remove_snapshot_file=snapshot_owned,
             )
 
@@ -315,16 +358,28 @@ def _cleanup_video_snapshot(
     snapshot_directory: Path | None,
     created_directories: list[Path],
     *,
+    snapshot_identity: tuple[int, int] | None = None,
+    snapshot_directory_identity: tuple[int, int] | None = None,
     remove_snapshot_file: bool = True,
 ) -> None:
-    if remove_snapshot_file and snapshot_path is not None:
+    if remove_snapshot_file and snapshot_path is not None and snapshot_identity is not None:
         try:
-            snapshot_path.unlink(missing_ok=True)
+            metadata = snapshot_path.lstat()
+            if (
+                stat.S_ISREG(metadata.st_mode)
+                and (metadata.st_dev, metadata.st_ino) == snapshot_identity
+            ):
+                snapshot_path.unlink()
         except OSError:
             pass
-    if snapshot_directory is not None:
+    if snapshot_directory is not None and snapshot_directory_identity is not None:
         try:
-            snapshot_directory.rmdir()
+            metadata = snapshot_directory.lstat()
+            if (
+                stat.S_ISDIR(metadata.st_mode)
+                and (metadata.st_dev, metadata.st_ino) == snapshot_directory_identity
+            ):
+                snapshot_directory.rmdir()
         except OSError:
             pass
     for directory in reversed(created_directories):
@@ -587,7 +642,12 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _validate_output_directory(output_dir: Path, sources: list[Path]) -> None:
+def _validate_output_directory(
+    output_dir: Path,
+    sources: list[Path],
+    *,
+    check_source_identity: bool = True,
+) -> None:
     _require_local_output_path(output_dir)
     if ".." in output_dir.parts:
         raise VideoAnalysisError(f"输出路径包含父目录跳转，拒绝写入：{output_dir}")
@@ -597,6 +657,17 @@ def _validate_output_directory(output_dir: Path, sources: list[Path]) -> None:
     except (OSError, RuntimeError) as exc:
         raise VideoAnalysisError(f"无法安全解析输出路径：{output_dir}") from exc
     for source in sources:
+        source_absolute = Path(os.path.abspath(source))
+        output_absolute = Path(os.path.abspath(output_dir))
+        if (
+            _is_within(source_absolute, output_absolute)
+            or _is_within(output_absolute, source_absolute.parent)
+        ):
+            raise VideoAnalysisError(
+                f"输出路径与源视频目录重合，拒绝写入：{output_dir}；源视频：{source}"
+            )
+        if not check_source_identity:
+            continue
         try:
             resolved_source = source.resolve(strict=False)
             source_parent = source.parent.resolve(strict=False)

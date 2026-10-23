@@ -691,6 +691,140 @@ def test_download_suppresses_client_default_auth_and_cookies(tmp_path, client_op
     http.close()
 
 
+def test_download_never_replays_set_cookie_between_same_host_requests(tmp_path):
+    requests: list[httpx.Request] = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(
+            200,
+            headers={"Set-Cookie": "session=private; Path=/; Secure; HttpOnly"},
+            content=b"video",
+            request=request,
+        )
+
+    client = KlingClient(
+        BASE_URL,
+        token_provider=lambda: "unused",
+        api_transport=httpx.MockTransport(lambda request: httpx.Response(500, request=request)),
+        download_transport=httpx.MockTransport(handler),
+        host_resolver=lambda _host: ["93.184.216.34"],
+    )
+    try:
+        client.download(
+            "https://cdn-one.example.org/one.mp4",
+            tmp_path / "one.mp4",
+            allowed_root=tmp_path,
+        )
+        client.download(
+            "https://cdn-one.example.org/two.mp4",
+            tmp_path / "two.mp4",
+            allowed_root=tmp_path,
+        )
+    finally:
+        client.close()
+
+    assert len(requests) == 2
+    assert all("Cookie" not in request.headers for request in requests)
+    assert all("Authorization" not in request.headers for request in requests)
+    assert all("Proxy-Authorization" not in request.headers for request in requests)
+
+
+def test_download_never_replays_cookie_across_hosts_pinned_to_same_ip(tmp_path):
+    requests: list[httpx.Request] = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(
+            200,
+            headers={"Set-Cookie": "session=private; Path=/; Secure; HttpOnly"},
+            content=b"video",
+            request=request,
+        )
+
+    client = KlingClient(
+        BASE_URL,
+        token_provider=lambda: "unused",
+        api_transport=httpx.MockTransport(lambda request: httpx.Response(500, request=request)),
+        download_transport=httpx.MockTransport(handler),
+        host_resolver=lambda _host: ["93.184.216.34"],
+    )
+    try:
+        client.download(
+            "https://cdn-one.example.org/one.mp4",
+            tmp_path / "one.mp4",
+            allowed_root=tmp_path,
+        )
+        client.download(
+            "https://cdn-two.example.org/two.mp4",
+            tmp_path / "two.mp4",
+            allowed_root=tmp_path,
+        )
+    finally:
+        client.close()
+
+    assert len(requests) == 2
+    assert [request.headers["Host"] for request in requests] == [
+        "cdn-one.example.org",
+        "cdn-two.example.org",
+    ]
+    assert [request.url.host for request in requests] == [
+        "93.184.216.34",
+        "93.184.216.34",
+    ]
+    assert all("Cookie" not in request.headers for request in requests)
+    assert all("Authorization" not in request.headers for request in requests)
+    assert all("Proxy-Authorization" not in request.headers for request in requests)
+
+
+@pytest.mark.parametrize("first_status", [302, 403])
+def test_download_does_not_replay_set_cookie_from_redirect_or_error_response(
+    tmp_path, first_status
+):
+    requests: list[httpx.Request] = []
+
+    def handler(request):
+        requests.append(request)
+        if len(requests) == 1:
+            headers = {"Set-Cookie": "session=private; Path=/; Secure; HttpOnly"}
+            if first_status == 302:
+                headers["Location"] = "https://other.example.org/redirected.mp4"
+            return httpx.Response(
+                first_status,
+                headers=headers,
+                content=b"",
+                request=request,
+            )
+        return httpx.Response(200, content=b"video", request=request)
+
+    client = KlingClient(
+        BASE_URL,
+        token_provider=lambda: "unused",
+        api_transport=httpx.MockTransport(lambda request: httpx.Response(500, request=request)),
+        download_transport=httpx.MockTransport(handler),
+        host_resolver=lambda _host: ["93.184.216.34"],
+    )
+    try:
+        with pytest.raises(KlingError):
+            client.download(
+                "https://cdn-one.example.org/first.mp4",
+                tmp_path / "first.mp4",
+                allowed_root=tmp_path,
+            )
+        client.download(
+            "https://cdn-one.example.org/second.mp4",
+            tmp_path / "second.mp4",
+            allowed_root=tmp_path,
+        )
+    finally:
+        client.close()
+
+    assert len(requests) == 2
+    assert all("Cookie" not in request.headers for request in requests)
+    assert all("Authorization" not in request.headers for request in requests)
+    assert all("Proxy-Authorization" not in request.headers for request in requests)
+
+
 @pytest.mark.parametrize("outcome", ["success", "http-error", "network-error"])
 def test_httpx_info_and_debug_logs_never_include_signed_download_url(tmp_path, caplog, outcome):
     signed_url = "https://cdn.example.org/secret-path.mp4?signature=log-private-value&expires=1"

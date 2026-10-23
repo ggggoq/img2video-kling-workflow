@@ -367,11 +367,15 @@ class KlingClient:
             output = os.fdopen(file_descriptor, "wb")
             file_descriptor = None
             with output:
-                request = self._download_client.build_request(
-                    "GET", connect_url, headers={"Accept": "video/*"}, timeout=_TIMEOUT
+                request = httpx.Request(
+                    "GET",
+                    connect_url,
+                    headers={"Accept": "video/*", "Host": host_header},
+                    extensions={
+                        "timeout": _TIMEOUT.as_dict(),
+                        "sni_hostname": original_host,
+                    },
                 )
-                request.headers["Host"] = host_header
-                request.extensions["sni_hostname"] = original_host
                 with _redact_transport_logs({url}):
                     with closing(
                         self._download_client.send(

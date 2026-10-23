@@ -1,15 +1,22 @@
 from __future__ import annotations
 
 import base64
+from contextlib import closing
+import ipaddress
 import httpx
 import json
+import logging
 import os
 import re
+import socket
+import stat
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote, urlsplit
+
+import jwt
 
 from .assets import PreparedAssets
 
@@ -25,6 +32,8 @@ _JWT_PATTERN = re.compile(
 _BEARER_PATTERN = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
 _URL_PATTERN = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
 _LONG_BASE64_PATTERN = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{80,}={0,2}(?![A-Za-z0-9+/])")
+_REPARSE_POINT_ATTRIBUTE = 0x400
+_DEFAULT_MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024
 
 
 class KlingError(RuntimeError):
@@ -72,6 +81,31 @@ class RemoteVideo(RemoteTask):
     duration: str | None = None
 
 
+@dataclass(frozen=True)
+class _DirectorySnapshot:
+    allowed_root: Path
+    destination_parent: Path
+    identities: tuple[tuple[Path, tuple[int, int]], ...]
+
+
+class _HttpxLogSanitizer(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+        except Exception:
+            return True
+        redacted = _URL_PATTERN.sub("[已隐藏下载链接]", rendered)
+        if redacted != rendered:
+            record.msg = redacted
+            record.args = ()
+        return True
+
+
+_httpx_logger = logging.getLogger("httpx")
+if not any(isinstance(item, _HttpxLogSanitizer) for item in _httpx_logger.filters):
+    _httpx_logger.addFilter(_HttpxLogSanitizer())
+
+
 class KlingClient:
     def __init__(
         self,
@@ -79,12 +113,22 @@ class KlingClient:
         *,
         token_provider: Callable[[], str],
         http: object | None = None,
+        host_resolver: Callable[[str], Iterable[str]] | None = None,
+        max_download_bytes: int = _DEFAULT_MAX_DOWNLOAD_BYTES,
     ) -> None:
         if base_url.rstrip("/") != BASE_URL:
             raise KlingError("可灵 API 地址必须使用固定的北京域名")
         self.base_url = BASE_URL
         self._token_provider = token_provider
         self._http = http if http is not None else httpx.Client()
+        if (
+            not isinstance(max_download_bytes, int)
+            or isinstance(max_download_bytes, bool)
+            or max_download_bytes <= 0
+        ):
+            raise KlingError("可灵下载体积上限必须为正整数")
+        self._max_download_bytes = max_download_bytes
+        self._host_resolver = _system_host_resolver if host_resolver is None else host_resolver
 
     def check_connection(self) -> ConnectionResult:
         payload = self._request(
@@ -206,23 +250,48 @@ class KlingClient:
     def query_video_by_external_id(self, external_task_id: str) -> RemoteVideo:
         return self.query_video(external_task_id=external_task_id)
 
-    def download(self, url: str, destination: str | Path) -> Path:
-        if not _valid_https_url(url):
-            raise KlingError("可灵下载地址无效")
+    def download(
+        self,
+        url: str,
+        destination: str | Path,
+        *,
+        allowed_root: str | Path,
+    ) -> Path:
         target = Path(destination)
-        if not target.parent.is_dir():
-            raise KlingError("视频下载目标文件夹不存在")
+        root = Path(allowed_root)
+        snapshot = _capture_directory_snapshot(root, target.parent)
+        _reject_existing_download_target(target)
+        _validate_public_download_url(url, self._host_resolver)
 
         file_descriptor: int | None = None
         temporary_path: Path | None = None
+        temporary_identity: tuple[int, int] | None = None
         try:
+            _verify_directory_snapshot(snapshot)
             file_descriptor, raw_temporary = tempfile.mkstemp(
                 prefix=f".{target.name}.", suffix=".download", dir=target.parent
             )
             temporary_path = Path(raw_temporary)
-            with os.fdopen(file_descriptor, "wb") as output:
-                file_descriptor = None
-                with self._http.stream("GET", url, timeout=_TIMEOUT) as response:
+            descriptor_stat = os.fstat(file_descriptor)
+            temporary_identity = (int(descriptor_stat.st_dev), int(descriptor_stat.st_ino))
+            if temporary_identity != _file_identity(temporary_path):
+                raise KlingError("下载临时文件身份在创建期间发生变化")
+            output = os.fdopen(file_descriptor, "wb")
+            file_descriptor = None
+            with output:
+                request = self._http.build_request(
+                    "GET", url, headers={"Accept": "video/*"}, timeout=_TIMEOUT
+                )
+                for sensitive_header in ("authorization", "proxy-authorization", "cookie"):
+                    request.headers.pop(sensitive_header, None)
+                with closing(
+                    self._http.send(
+                        request,
+                        stream=True,
+                        auth=None,
+                        follow_redirects=False,
+                    )
+                ) as response:
                     try:
                         response.raise_for_status()
                     except httpx.HTTPStatusError:
@@ -232,13 +301,34 @@ class KlingClient:
                     content_type = response.headers.get("content-type", "").lower()
                     if "json" in content_type or "text/html" in content_type:
                         raise KlingError("可灵下载地址返回了错误响应")
+                    declared_size = _content_length(response.headers.get("content-length"))
+                    if declared_size is not None and declared_size > self._max_download_bytes:
+                        raise KlingError("可灵视频超过本地下载体积上限")
+                    received = 0
                     for chunk in response.iter_bytes():
-                        if chunk:
-                            output.write(chunk)
+                        if not chunk:
+                            continue
+                        received += len(chunk)
+                        if received > self._max_download_bytes:
+                            raise KlingError("可灵视频超过本地下载体积上限")
+                        output.write(chunk)
+                    if received == 0:
+                        raise KlingError("可灵下载内容为空，未保存文件")
                 output.flush()
                 os.fsync(output.fileno())
-            os.rename(temporary_path, target)
-            temporary_path = None
+
+            _verify_directory_snapshot(snapshot)
+            _verify_file_identity(temporary_path, temporary_identity)
+            _reject_existing_download_target(target)
+            _publish_temp_exclusive(temporary_path, target)
+            if os.name == "nt":
+                temporary_path = None
+            _verify_directory_snapshot(snapshot)
+            if _file_identity(target) != temporary_identity:
+                raise KlingError("下载文件发布后的身份校验失败")
+            if temporary_path is not None:
+                _safe_unlink_owned_temp(temporary_path, temporary_identity, snapshot)
+                temporary_path = None
             return target
         except FileExistsError:
             raise KlingError("下载目标文件已存在，已保留原文件") from None
@@ -246,7 +336,7 @@ class KlingClient:
             raise
         except httpx.HTTPError as exc:
             raise KlingError(f"可灵视频下载失败：{type(exc).__name__}") from None
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, TypeError) as exc:
             raise KlingError(f"可灵视频下载失败：{type(exc).__name__}") from None
         finally:
             if file_descriptor is not None:
@@ -254,11 +344,8 @@ class KlingClient:
                     os.close(file_descriptor)
                 except OSError:
                     pass
-            if temporary_path is not None:
-                try:
-                    temporary_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            if temporary_path is not None and temporary_identity is not None:
+                _safe_unlink_owned_temp(temporary_path, temporary_identity, snapshot)
 
     def _request(
         self,
@@ -278,7 +365,7 @@ class KlingClient:
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
         }
-        sensitive_values = {token}
+        sensitive_values = _token_sensitive_values(token)
         sensitive_values.update(_image_values(json_body))
         try:
             response = self._http.request(
@@ -288,6 +375,7 @@ class KlingClient:
                 params=params,
                 json=json_body,
                 timeout=_TIMEOUT,
+                follow_redirects=False,
             )
             try:
                 response.raise_for_status()
@@ -315,7 +403,11 @@ class KlingClient:
                 raise NetworkUnknownOutcome() from None
             raise KlingError("可灵接口返回的数据结构无效")
         code = response_payload.get("code")
-        if isinstance(code, bool) or not isinstance(code, int) or code != 0:
+        if isinstance(code, bool) or not isinstance(code, int):
+            if method == "POST":
+                raise NetworkUnknownOutcome() from None
+            raise KlingError("可灵接口返回的数据结构无效")
+        if code != 0:
             safe_request_id = _safe_identifier(
                 response_payload.get("request_id"), sensitive_values=sensitive_values
             )
@@ -329,13 +421,17 @@ class KlingClient:
 
 def _parse_remote_task(payload: Mapping[str, object]) -> RemoteTask:
     data = _safe_mapping(payload.get("data"))
-    task_id = _safe_identifier(data.get("task_id"))
+    task_id = _strict_response_identifier(data.get("task_id"), "task_id")
     status = _safe_text(data.get("task_status"), limit=32)
     if not task_id or status not in _VALID_STATUSES:
         raise KlingError("可灵任务响应缺少有效 task_id 或 task_status")
     task_info = _safe_mapping(data.get("task_info"))
-    external_task_id = _safe_identifier(task_info.get("external_task_id"))
-    request_id = _safe_identifier(payload.get("request_id"))
+    external_task_id = _strict_response_identifier(
+        task_info.get("external_task_id"), "external_task_id", optional=True
+    )
+    request_id = _strict_response_identifier(
+        payload.get("request_id"), "request_id", optional=True
+    )
     message = _safe_text(data.get("task_status_msg")) or _safe_text(payload.get("message"))
     unit_deduction = _safe_text(data.get("final_unit_deduction"), limit=64) or None
     balance_deduction = _safe_deduction(data.get("final_balance_deduction"))
@@ -381,10 +477,9 @@ def _safe_response(
         safe_payload["data"] = None
         return safe_payload
 
+    raw_task_id = raw_data.get("task_id")
     safe_data: dict[str, object] = {
-        "task_id": _safe_identifier(
-            raw_data.get("task_id"), sensitive_values=sensitive_values
-        ),
+        "task_id": _safe_identifier(raw_task_id, sensitive_values=sensitive_values),
         "task_status": _safe_text(
             raw_data.get("task_status"), limit=32, sensitive_values=sensitive_values
         ),
@@ -394,9 +489,18 @@ def _safe_response(
     }
     task_info = raw_data.get("task_info")
     if isinstance(task_info, Mapping):
+        raw_external_id = task_info.get("external_task_id")
         safe_data["task_info"] = {
-            "external_task_id": _safe_identifier(
-                task_info.get("external_task_id"), sensitive_values=sensitive_values
+            "external_task_id": (
+                None
+                if raw_external_id is None
+                else (
+                    _safe_identifier(raw_external_id, sensitive_values=sensitive_values)
+                    if isinstance(raw_external_id, str)
+                    and raw_external_id
+                    and raw_external_id == raw_external_id.strip()
+                    else ""
+                )
             )
         }
     for key in ("final_unit_deduction",):
@@ -454,6 +558,8 @@ def _safe_mapping(value: object) -> Mapping[str, object]:
 def _safe_identifier(
     value: object, *, sensitive_values: set[str] | frozenset[str] = frozenset()
 ) -> str | None:
+    if not isinstance(value, str):
+        return None
     text = _safe_text(value, limit=256, sensitive_values=sensitive_values)
     return text or None
 
@@ -465,6 +571,8 @@ def _safe_text(
     sensitive_values: set[str] | frozenset[str] = frozenset(),
 ) -> str:
     if value is None or isinstance(value, (dict, list, tuple, bytes, bytearray)):
+        return ""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         return ""
     text = str(value).strip()
     for sensitive in sorted((item for item in sensitive_values if item), key=len, reverse=True):
@@ -501,7 +609,12 @@ def _string_values(value: object) -> set[str]:
 
 
 def _validate_external_id(value: object) -> None:
-    if not isinstance(value, str) or not value or value != value.strip():
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or value in {".", ".."}
+    ):
         raise KlingError("external_task_id 必须是非空文本")
 
 
@@ -509,7 +622,12 @@ def _select_identifier(task_id: str | None, external_task_id: str | None) -> str
     if (task_id is None) == (external_task_id is None):
         raise KlingError("查询时必须且只能提供 task_id 或 external_task_id")
     identifier = task_id if task_id is not None else external_task_id
-    if not isinstance(identifier, str) or not identifier or identifier != identifier.strip():
+    if (
+        not isinstance(identifier, str)
+        or not identifier
+        or identifier != identifier.strip()
+        or identifier in {".", ".."}
+    ):
         raise KlingError("查询任务标识无效")
     return identifier
 
@@ -521,4 +639,233 @@ def _valid_https_url(value: str) -> bool:
         parsed = urlsplit(value)
     except ValueError:
         return False
-    return parsed.scheme == "https" and bool(parsed.netloc) and not parsed.username and not parsed.password
+    try:
+        port = parsed.port
+        hostname = parsed.hostname
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "https"
+        and bool(hostname)
+        and bool(parsed.netloc)
+        and not parsed.username
+        and not parsed.password
+        and (port is None or 1 <= port <= 65535)
+    )
+
+
+def _strict_response_identifier(
+    value: object, field_name: str, *, optional: bool = False
+) -> str | None:
+    if value is None and optional:
+        return None
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or value in {".", ".."}
+    ):
+        raise KlingError(f"可灵响应中的 {field_name} 类型或内容无效")
+    return value
+
+
+def _token_sensitive_values(token: str) -> set[str]:
+    sensitive = {token}
+    try:
+        claims = jwt.decode(
+            token,
+            key="",
+            algorithms=["HS256"],
+            options={
+                "verify_signature": False,
+                "verify_exp": False,
+                "verify_nbf": False,
+                "verify_aud": False,
+            },
+        )
+    except Exception:
+        return sensitive
+    access_key = claims.get("iss") if isinstance(claims, Mapping) else None
+    if isinstance(access_key, str) and access_key:
+        sensitive.add(access_key)
+    return sensitive
+
+
+def _validate_public_download_url(
+    value: str, host_resolver: Callable[[str], Iterable[str]]
+) -> None:
+    if not _valid_https_url(value):
+        raise KlingError("可灵下载地址无效")
+    parsed = urlsplit(value)
+    host = (parsed.hostname or "").rstrip(".").lower()
+    try:
+        port = parsed.port or 443
+    except ValueError:
+        raise KlingError("可灵下载地址端口无效") from None
+    if port != 443 or not host or host == "localhost" or host.endswith(
+        (".localhost", ".local", ".internal", ".example", ".test", ".invalid", ".onion")
+    ):
+        raise KlingError("可灵下载地址主机不受允许")
+
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            resolved = tuple(host_resolver(host))
+        except Exception:
+            raise KlingError("可灵下载地址无法安全解析") from None
+        if not resolved:
+            raise KlingError("可灵下载地址无法安全解析")
+    else:
+        resolved = (literal,)
+
+    for address in resolved:
+        try:
+            parsed_address = ipaddress.ip_address(str(address))
+        except (TypeError, ValueError):
+            raise KlingError("可灵下载地址解析结果无效") from None
+        if not parsed_address.is_global:
+            raise KlingError("可灵下载地址不能指向本机、内网或保留地址")
+
+
+def _system_host_resolver(host: str) -> tuple[str, ...]:
+    try:
+        results = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError:
+        raise KlingError("可灵下载地址无法安全解析") from None
+    return tuple(result[4][0] for result in results)
+
+
+def _content_length(value: str | None) -> int | None:
+    if value is None:
+        return None
+    text = value.strip()
+    if not text or not text.isascii() or not text.isdecimal():
+        raise KlingError("可灵下载响应的 Content-Length 无效")
+    return int(text)
+
+
+def _capture_directory_snapshot(
+    allowed_root: str | Path, destination_parent: str | Path
+) -> _DirectorySnapshot:
+    raw_root = Path(allowed_root)
+    raw_parent = Path(destination_parent)
+    if ".." in raw_root.parts or ".." in raw_parent.parts:
+        raise KlingError("下载路径不能包含父目录跳转")
+    root = Path(os.path.abspath(raw_root))
+    parent = Path(os.path.abspath(raw_parent))
+
+    ordered_paths: list[Path] = []
+    for candidate in (*reversed(root.parents), root, *reversed(parent.parents), parent):
+        if candidate not in ordered_paths:
+            ordered_paths.append(candidate)
+
+    identities: list[tuple[Path, tuple[int, int]]] = []
+    try:
+        for directory in ordered_paths:
+            metadata = directory.lstat()
+            attributes = getattr(metadata, "st_file_attributes", 0)
+            if (
+                stat.S_ISLNK(metadata.st_mode)
+                or attributes & _REPARSE_POINT_ATTRIBUTE
+                or not stat.S_ISDIR(metadata.st_mode)
+            ):
+                raise KlingError("允许输出根或下载父链包含链接、重解析点或非目录")
+            identity = (int(metadata.st_dev), int(metadata.st_ino))
+            if identity == (0, 0):
+                raise KlingError("文件系统无法提供可靠的下载目录身份")
+            identities.append((directory, identity))
+    except FileNotFoundError:
+        raise KlingError("下载目标文件夹不存在") from None
+    except OSError:
+        raise KlingError("无法安全检查下载目录") from None
+
+    snapshot = _DirectorySnapshot(root, parent, tuple(identities))
+    _verify_directory_snapshot(snapshot)
+    try:
+        resolved_root = root.resolve(strict=True)
+        resolved_parent = parent.resolve(strict=True)
+        if resolved_parent != resolved_root:
+            resolved_parent.relative_to(resolved_root)
+    except (OSError, RuntimeError, ValueError):
+        raise KlingError("下载目标必须严格位于已存在的允许输出目录内") from None
+    _verify_directory_snapshot(snapshot)
+    return snapshot
+
+
+def _verify_directory_snapshot(snapshot: _DirectorySnapshot) -> None:
+    try:
+        for directory, expected_identity in snapshot.identities:
+            metadata = directory.lstat()
+            attributes = getattr(metadata, "st_file_attributes", 0)
+            actual_identity = (int(metadata.st_dev), int(metadata.st_ino))
+            if (
+                stat.S_ISLNK(metadata.st_mode)
+                or attributes & _REPARSE_POINT_ATTRIBUTE
+                or not stat.S_ISDIR(metadata.st_mode)
+                or actual_identity != expected_identity
+            ):
+                raise KlingError("下载目录身份发生变化，已停止发布")
+    except (FileNotFoundError, OSError):
+        raise KlingError("下载目录身份发生变化，已停止发布") from None
+
+
+def _reject_existing_download_target(target: Path) -> None:
+    if target.name in {"", ".", ".."}:
+        raise KlingError("下载目标文件名无效")
+    try:
+        target.lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise KlingError("无法安全检查下载目标") from None
+    raise KlingError("下载目标文件已存在，已保留原文件")
+
+
+def _publish_temp_exclusive(temporary_path: Path, target: Path) -> None:
+    try:
+        if os.name == "nt":
+            # Windows rename is atomic and fails when the destination already exists.
+            os.rename(temporary_path, target)
+        else:
+            # A hard-link creation is atomic and never replaces an existing destination.
+            os.link(temporary_path, target)
+    except FileExistsError:
+        raise KlingError("下载目标文件已存在，已保留原文件") from None
+
+
+def _file_identity(path: str | Path) -> tuple[int, int]:
+    try:
+        metadata = Path(path).lstat()
+    except OSError:
+        raise KlingError("下载临时文件身份无法验证") from None
+    attributes = getattr(metadata, "st_file_attributes", 0)
+    identity = (int(metadata.st_dev), int(metadata.st_ino))
+    if (
+        stat.S_ISLNK(metadata.st_mode)
+        or attributes & _REPARSE_POINT_ATTRIBUTE
+        or not stat.S_ISREG(metadata.st_mode)
+        or identity == (0, 0)
+    ):
+        raise KlingError("下载临时文件类型或身份无效")
+    return identity
+
+
+def _verify_file_identity(path: str | Path, expected_identity: tuple[int, int]) -> None:
+    if _file_identity(path) != expected_identity:
+        raise KlingError("下载临时文件身份发生变化，已停止发布")
+
+
+def _safe_unlink_owned_temp(
+    path: str | Path,
+    expected_identity: tuple[int, int],
+    snapshot: _DirectorySnapshot | None = None,
+) -> bool:
+    try:
+        if snapshot is not None:
+            _verify_directory_snapshot(snapshot)
+        _verify_file_identity(path, expected_identity)
+        Path(path).unlink()
+    except (KlingError, OSError):
+        return False
+    return True

@@ -450,8 +450,8 @@ git commit -m "feat: analyze reference videos and validate storyboards"
 - Create: `tests/test_client.py`
 
 **Interfaces:**
-- Produces: `CredentialStore.status() -> dict[str, str]`, `CredentialStore.read() -> tuple[str, str]`, `encode_token(ak, sk, now) -> str`, `KlingClient.check_connection()`, `KlingClient.create_element(prepared, sku, external_task_id) -> RemoteTask`, `KlingClient.query_element(task_id=None, external_task_id=None) -> RemoteElement`, `KlingClient.create_video(payload) -> RemoteTask`, `KlingClient.query_video(task_id=None, external_task_id=None) -> RemoteVideo`, `KlingClient.query_video_by_external_id(external_task_id) -> RemoteVideo`, `KlingClient.download(url, destination) -> Path`.
-- Consumes: payload dictionaries produced by Task 3; injected `httpx.Client`-compatible transport.
+- Produces: `CredentialStore.status() -> dict[str, str]`, `CredentialStore.read() -> tuple[str, str]`, `encode_token(ak, sk, now) -> str`, `KlingClient.check_connection()`, `KlingClient.create_element(prepared, sku, external_task_id) -> RemoteTask`, `KlingClient.query_element(task_id=None, external_task_id=None) -> RemoteElement`, `KlingClient.create_video(payload) -> RemoteTask`, `KlingClient.query_video(task_id=None, external_task_id=None) -> RemoteVideo`, `KlingClient.query_video_by_external_id(external_task_id) -> RemoteVideo`, `KlingClient.download(url, destination, *, allowed_root) -> Path`.
+- Consumes: payload dictionaries produced by Task 3; injected `httpx.Client`-compatible transport and injectable host resolver for offline download-address policy tests; configurable positive `max_download_bytes`.
 
 - [ ] **Step 1: Write failing security and request-schema tests**
 
@@ -492,6 +492,8 @@ SERVICE = "可灵图生视频"
 ACCESS_USER = "access-key"
 SECRET_USER = "secret-key"
 ```
+
+Every API and download request explicitly disables redirects. Downloads require an explicit `allowed_root`, reject non-public URL destinations, send no client Authorization/auth/cookies, and enforce the configured byte limit before publishing a nonempty file.
 
 JWT generation is exactly:
 

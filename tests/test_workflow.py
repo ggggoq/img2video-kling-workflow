@@ -1355,6 +1355,117 @@ def test_overlong_task4_temporary_path_is_rejected_before_download(project, monk
     assert project.client.download_calls == []
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows Task 4 UTF-16 path budget")
+@pytest.mark.parametrize(
+    ("parent_component", "expected_units", "rejected"),
+    [
+        ("a" * 213, 259, False),
+        ("a" * 214, 260, True),
+        ("中" * 213, 259, False),
+        ("中" * 214, 260, True),
+    ],
+)
+def test_task4_temp_path_ascii_and_bmp_boundaries_use_one_utf16_unit(
+    project, parent_component, expected_units, rejected
+):
+    candidate = (
+        Path("C:/") / parent_component / ".c-0123456789abcdef.mp4"
+    )
+    temp_name = f".{candidate.name}.{'x' * 8}.download"
+    temp_path = candidate.parent / temp_name
+    expected = len(str(temp_path).encode("utf-16-le")) // 2
+    assert expected == expected_units
+    assert len(str(temp_path)) == expected_units
+
+    if rejected:
+        with pytest.raises(WorkflowError, match="路径过长") as error:
+            project.workflow._assert_task4_temporary_path_budget(candidate)
+        assert str(candidate.parent) not in str(error.value)
+    else:
+        project.workflow._assert_task4_temporary_path_budget(candidate)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Task 4 UTF-16 path budget")
+def test_task4_temp_path_rejects_non_bmp_utf16_overflow(project):
+    parent_component = "a" * 198 + "😀" * 10
+    candidate = Path("C:/") / parent_component / ".c-0123456789abcdef.mp4"
+    temp_name = f".{candidate.name}.{'x' * 8}.download"
+    temp_path = candidate.parent / temp_name
+    rendered = str(temp_path)
+    assert len(rendered) == 254
+    assert len(rendered.encode("utf-16-le")) // 2 == 264
+
+    with pytest.raises(WorkflowError, match="路径过长") as error:
+        project.workflow._assert_task4_temporary_path_budget(candidate)
+    assert str(candidate.parent) not in str(error.value)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Task 4 UTF-16 path budget")
+def test_non_bmp_overflow_fails_before_real_client_resolver_or_download(project, monkeypatch):
+    run_dir = prepare_waiting(project)
+    run = project.store.update(
+        run_dir,
+        status=TaskStatus.VIDEO_PROCESSING,
+        video_external_id="video-ext-safe",
+        video_task_id="video-task-safe",
+    )
+    remote = RemoteVideo(
+        "video-task-safe",
+        "succeed",
+        external_task_id="video-ext-safe",
+        download_url="https://cdn.example.org/video.mp4",
+    )
+    resolver_calls = []
+    download_requests = []
+    api_requests = []
+    client = KlingClient(
+        token_provider=lambda: "offline-fake-token",
+        api_transport=httpx.MockTransport(
+            lambda request: api_requests.append(request) or httpx.Response(200, request=request)
+        ),
+        download_transport=httpx.MockTransport(
+            lambda request: download_requests.append(request)
+            or httpx.Response(200, content=b"offline fake video", request=request)
+        ),
+        host_resolver=lambda host: resolver_calls.append(host) or ("93.184.216.34",),
+    )
+    download_calls = []
+    original_download = client.download
+
+    def observed_download(*args, **kwargs):
+        download_calls.append(args[0])
+        return original_download(*args, **kwargs)
+
+    client.download = observed_download
+    project.workflow.client = client
+    original_download_paths = project.workflow._download_paths
+
+    def non_bmp_overflow_paths(path, sku, transaction):
+        _, final = original_download_paths(path, sku, transaction)
+        parent_text = str(path)
+        temp_name = f".{transaction['candidate']}.{'x' * 8}.download"
+        filler_characters = 254 - len(parent_text) - 2 - len(temp_name)
+        filler = "a" * (filler_characters - 10) + "😀" * 10
+        candidate = path / filler / transaction["candidate"]
+        rendered_temp = str(candidate.parent / temp_name)
+        assert len(rendered_temp) == 254
+        assert len(rendered_temp.encode("utf-16-le")) // 2 == 264
+        return candidate, final
+
+    monkeypatch.setattr(project.workflow, "_download_paths", non_bmp_overflow_paths)
+    try:
+        with pytest.raises(WorkflowError, match="路径过长") as error:
+            project.workflow._download_and_validate(run, remote)
+    finally:
+        client.close()
+
+    assert "F:\\" not in str(error.value)
+    assert download_calls == []
+    assert resolver_calls == []
+    assert download_requests == []
+    assert api_requests == []
+
+
 def test_known_exclusive_candidate_collision_replans_and_retries_without_posts(project):
     run_dir = prepare_waiting(project)
     project.client.attach_run(run_dir)

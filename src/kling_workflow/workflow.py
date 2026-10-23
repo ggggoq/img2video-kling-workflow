@@ -884,8 +884,16 @@ class Workflow:
         temporary_name = (
             f".{candidate.name}.{'x' * _TASK4_TEMP_RANDOM_LENGTH}.download"
         )
-        temporary_path = Path(os.path.abspath(candidate.parent / temporary_name))
-        if len(str(temporary_path)) > _WINDOWS_MAX_PATH:
+        try:
+            normalized_path = os.path.normpath(
+                os.path.abspath(os.fspath(candidate.parent / temporary_name))
+            )
+            path_code_units = len(normalized_path.encode("utf-16-le")) // 2
+        except (OSError, TypeError, UnicodeError):
+            raise WorkflowError(
+                "无法安全检查本地视频输出路径，尚未开始下载"
+            ) from None
+        if path_code_units > _WINDOWS_MAX_PATH:
             raise WorkflowError(
                 "本地视频输出路径过长，尚未开始下载；请缩短项目路径后重新续查"
             )

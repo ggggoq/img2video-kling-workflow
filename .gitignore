@@ -1,2 +1,15 @@
 .worktrees/
 .superpowers/
+.venv/
+01效果参考视频/*
+!01效果参考视频/.gitkeep
+02款号参考图/*
+!02款号参考图/.gitkeep
+03生成结果/*
+!03生成结果/.gitkeep
+*.mp4
+*.mov
+*.jwt
+*.key
+__pycache__/
+.pytest_cache/

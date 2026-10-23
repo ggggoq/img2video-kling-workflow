@@ -1,5 +1,7 @@
 import hashlib
+import os
 import random
+import subprocess
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -33,6 +35,15 @@ def sku_dir(project, sku="KF1"):
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def tree_snapshot(root):
+    return {
+        path.relative_to(root).as_posix(): (
+            path.is_dir(), None if path.is_dir() else path.read_bytes()
+        )
+        for path in root.rglob("*")
+    }
 
 
 def test_scan_requires_exactly_one_front_image(project, make_image):
@@ -158,6 +169,92 @@ def test_prepare_reuses_same_first_frame_for_the_same_sources(project, make_imag
     assert second.first_frame.read_bytes() == first_bytes
 
 
+@pytest.mark.parametrize("output_kind", ["same-directory", "nested-directory", "ancestor-directory"])
+def test_prepare_rejects_output_directory_overlapping_sources_before_writing(
+    project, make_image, tmp_path, output_kind
+):
+    source_dir = sku_dir(project)
+    front = make_image(source_dir / "01正面.jpg")
+    reference = make_image(source_dir / "02背面.jpg")
+    before = {path: path.read_bytes() for path in (front, reference)}
+    assets = scan_sku_images(project, "KF1")
+    before_tree = tree_snapshot(project.root)
+    run_dir = {
+        "same-directory": source_dir,
+        "nested-directory": source_dir / "derived",
+        "ancestor-directory": project.root,
+    }[output_kind]
+
+    with pytest.raises(AssetError, match="输出.*源素材"):
+        prepare_api_images(assets, run_dir)
+
+    assert {path: path.read_bytes() for path in before} == before
+    assert {path.name for path in source_dir.iterdir()} == {front.name, reference.name}
+    assert tree_snapshot(project.root) == before_tree
+
+
+def test_prepare_rejects_output_directory_symlink_to_source_before_writing(
+    project, make_image, tmp_path
+):
+    source_dir = sku_dir(project)
+    front = make_image(source_dir / "01正面.jpg")
+    reference = make_image(source_dir / "02背面.jpg")
+    before = {path: path.read_bytes() for path in (front, reference)}
+    assets = scan_sku_images(project, "KF1")
+    alias = tmp_path / "source-alias"
+    try:
+        alias.symlink_to(source_dir, target_is_directory=True)
+    except OSError as exc:
+        junction = subprocess.run(
+            ["cmd.exe", "/c", "mklink", "/J", str(alias), str(source_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if junction.returncode != 0 or not alias.exists():
+            pytest.skip(f"此 Windows 环境不允许创建目录链接或 junction：{exc}; {junction.stderr}")
+
+    try:
+        with pytest.raises(AssetError, match="输出.*源素材|重解析点"):
+            prepare_api_images(assets, alias)
+
+        assert {path: path.read_bytes() for path in before} == before
+        assert {path.name for path in source_dir.iterdir()} == {front.name, reference.name}
+    finally:
+        if alias.exists() and getattr(alias.lstat(), "st_file_attributes", 0) & 0x400:
+            os.rmdir(alias)
+
+
+def test_prepare_rejects_windows_reparse_component_before_creating_output(
+    project, make_image, tmp_path, monkeypatch
+):
+    front = make_image(sku_dir(project) / "01正面.jpg")
+    reference = make_image(sku_dir(project) / "02背面.jpg")
+    source_hashes = {path: digest(path) for path in (front, reference)}
+    assets = scan_sku_images(project, "KF1")
+    reparse_component = tmp_path / "junction-component"
+    reparse_component.mkdir()
+    lstat = Path.lstat
+
+    def mark_as_reparse(path):
+        metadata = lstat(path)
+        if path == reparse_component:
+            return type(
+                "ReparseStat",
+                (),
+                {"st_mode": metadata.st_mode, "st_file_attributes": 0x400},
+            )()
+        return metadata
+
+    monkeypatch.setattr(Path, "lstat", mark_as_reparse)
+
+    with pytest.raises(AssetError, match="重解析点"):
+        prepare_api_images(assets, reparse_component / "run")
+
+    assert {path: digest(path) for path in source_hashes} == source_hashes
+    assert list(reparse_component.iterdir()) == []
+
+
 def test_prepare_compresses_oversize_copy_without_downscaling_below_1080(project, make_image, tmp_path):
     source = sku_dir(project) / "01正面.jpg"
     source.parent.mkdir(parents=True, exist_ok=True)
@@ -182,9 +279,82 @@ def test_prepare_rejects_source_changed_after_scan(project, make_image, tmp_path
     make_image(sku_dir(project) / "02背面.jpg")
     assets = scan_sku_images(project, "KF1")
     make_image(source, color=(20, 40, 60))
+    changed_after_scan = source.read_bytes()
 
     with pytest.raises(AssetError, match="扫描后.*变化"):
         prepare_api_images(assets, tmp_path / "run")
+    assert source.read_bytes() == changed_after_scan
+    assert not (tmp_path / "run").exists()
+
+
+def test_scan_binds_metadata_and_hash_to_bytes_captured_before_jpeg_png_swap(
+    project, make_image, tmp_path, monkeypatch
+):
+    front = make_image(sku_dir(project) / "01正面.jpg", size=(500, 500), image_format="JPEG")
+    make_image(sku_dir(project) / "02背面.jpg")
+    original_bytes = front.read_bytes()
+    original_hash = hashlib.sha256(original_bytes).hexdigest()
+    path_read_bytes = Path.read_bytes
+    file_hash = assets_module.sha256_file
+    swapped = False
+
+    def read_and_swap(path):
+        nonlocal swapped
+        payload = path_read_bytes(path)
+        if path == front and not swapped:
+            swapped = True
+            make_image(front, size=(100, 100), image_format="PNG")
+        return payload
+
+    def hash_after_swap(path):
+        nonlocal swapped
+        if path == front and not swapped:
+            swapped = True
+            make_image(front, size=(100, 100), image_format="PNG")
+        return file_hash(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_and_swap)
+    monkeypatch.setattr(assets_module, "sha256_file", hash_after_swap)
+
+    assets = scan_sku_images(project, "KF1")
+    frontal = next(asset for asset in assets if asset.role == "frontal")
+    swapped_bytes = front.read_bytes()
+
+    assert (frontal.width, frontal.height, frontal.sha256) == (500, 500, original_hash)
+    assert hashlib.sha256(swapped_bytes).hexdigest() != original_hash
+    with pytest.raises(AssetError, match="扫描后发生变化"):
+        prepare_api_images(assets, tmp_path / "run")
+    assert not (tmp_path / "run").exists()
+    assert front.read_bytes() == swapped_bytes
+
+
+def test_prepare_derives_from_the_validated_snapshot_when_source_swaps_and_returns(
+    project, make_image, tmp_path, monkeypatch
+):
+    front = make_image(sku_dir(project) / "01正面.jpg", size=(500, 500), image_format="JPEG")
+    make_image(sku_dir(project) / "02背面.jpg")
+    original_bytes = front.read_bytes()
+    bad_png = tmp_path / "small.png"
+    make_image(bad_png, size=(100, 100), image_format="PNG")
+    bad_bytes = bad_png.read_bytes()
+    assets = scan_sku_images(project, "KF1")
+    make_copy = assets_module._make_api_copy
+
+    def swap_while_copying(asset):
+        if asset.path == front:
+            front.write_bytes(bad_bytes)
+            try:
+                return make_copy(asset)
+            finally:
+                front.write_bytes(original_bytes)
+        return make_copy(asset)
+
+    monkeypatch.setattr(assets_module, "_make_api_copy", swap_while_copying)
+    prepared = prepare_api_images(assets, tmp_path / "run")
+
+    with Image.open(prepared.frontal.api_path) as derived:
+        assert (derived.size, derived.format) == ((500, 500), "JPEG")
+    assert hashlib.sha256(front.read_bytes()).digest() == hashlib.sha256(original_bytes).digest()
 
 
 def test_prepare_rejects_source_modified_while_creating_derived_copy(
@@ -194,11 +364,13 @@ def test_prepare_rejects_source_modified_while_creating_derived_copy(
     make_image(sku_dir(project) / "02背面.jpg")
     assets = scan_sku_images(project, "KF1")
     make_copy = assets_module._make_api_copy
+    modified_bytes = []
 
     def modify_after_copy(asset):
         result = make_copy(asset)
         if asset.path == source:
             make_image(source, color=(10, 20, 30))
+            modified_bytes.append(source.read_bytes())
         return result
 
     monkeypatch.setattr(assets_module, "_make_api_copy", modify_after_copy)
@@ -206,6 +378,8 @@ def test_prepare_rejects_source_modified_while_creating_derived_copy(
     with pytest.raises(AssetError, match="源图在扫描后发生变化"):
         prepare_api_images(assets, tmp_path / "run")
 
+    assert source.read_bytes() == modified_bytes[0]
+    assert not (tmp_path / "run").exists()
     assert not (tmp_path / "run" / "api_images").exists()
 
 
@@ -222,7 +396,209 @@ def test_prepare_stops_when_size_limit_cannot_be_met_without_low_resolution(
         prepare_api_images(assets, tmp_path / "run")
 
     assert digest(source) == before
+    assert not (tmp_path / "run").exists()
     assert not (tmp_path / "run" / "api_images").exists()
+
+
+def test_prepare_reuses_identical_existing_outputs_without_replacing_them(project, make_image, tmp_path):
+    make_image(sku_dir(project) / "01正面.jpg")
+    make_image(sku_dir(project) / "02背面.jpg")
+    assets = scan_sku_images(project, "KF1")
+    first = prepare_api_images(assets, tmp_path / "run")
+    paths = (*[item.api_path for item in (first.frontal, *first.references)], first.first_frame)
+    before = {path: (path.read_bytes(), path.stat().st_ino) for path in paths}
+
+    second = prepare_api_images(assets, tmp_path / "run")
+    after_paths = (*[item.api_path for item in (second.frontal, *second.references)], second.first_frame)
+
+    assert after_paths == paths
+    assert {path: (path.read_bytes(), path.stat().st_ino) for path in after_paths} == before
+
+
+def test_prepare_preserves_conflicting_existing_output_and_other_files(project, make_image, tmp_path):
+    make_image(sku_dir(project) / "01正面.jpg")
+    make_image(sku_dir(project) / "02背面.jpg")
+    assets = scan_sku_images(project, "KF1")
+    source_hashes = {asset.path: asset.sha256 for asset in assets}
+    prepared = prepare_api_images(assets, tmp_path / "run")
+    outputs = (*[item.api_path for item in (prepared.frontal, *prepared.references)], prepared.first_frame)
+    conflict = outputs[0]
+    conflict.write_bytes(b"pre-existing conflicting artifact")
+    before = {path: path.read_bytes() for path in outputs}
+
+    with pytest.raises(AssetError, match="现有输出内容冲突"):
+        prepare_api_images(assets, tmp_path / "run")
+
+    assert {path: path.read_bytes() for path in outputs} == before
+    assert {path: digest(path) for path in source_hashes} == source_hashes
+
+
+def test_prepare_rolls_back_only_new_files_after_second_publish_failure_and_allows_retry(
+    project, make_image, tmp_path, monkeypatch
+):
+    make_image(sku_dir(project) / "01正面.jpg")
+    make_image(sku_dir(project) / "02背面.jpg")
+    assets = scan_sku_images(project, "KF1")
+    source_hashes = {asset.path: asset.sha256 for asset in assets}
+    run_dir = tmp_path / "run"
+    initial = prepare_api_images(assets, run_dir)
+    outputs = (*[item.api_path for item in (initial.frontal, *initial.references)], initial.first_frame)
+    reused = outputs[0]
+    reused_before = (reused.read_bytes(), reused.stat().st_ino)
+    for path in outputs[1:]:
+        path.unlink()
+    publish = getattr(assets_module, "_publish_exclusive", None)
+    calls = 0
+
+    def fail_second_publish(temp_path, target_path):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("injected second publish error")
+        assert publish is not None
+        return publish(temp_path, target_path)
+
+    monkeypatch.setattr(assets_module, "_publish_exclusive", fail_second_publish, raising=False)
+
+    with pytest.raises(AssetError, match="衍生图片") as raised:
+        prepare_api_images(assets, run_dir)
+    assert isinstance(raised.value.__cause__, OSError)
+    assert (reused.read_bytes(), reused.stat().st_ino) == reused_before
+    assert all(not path.exists() for path in outputs[1:])
+    assert not list(run_dir.rglob("*.tmp-*"))
+    assert {path: digest(path) for path in source_hashes} == source_hashes
+
+    monkeypatch.undo()
+    retried = prepare_api_images(assets, run_dir)
+    assert all(path.is_file() for path in (*[item.api_path for item in (retried.frontal, *retried.references)], retried.first_frame))
+    assert (reused.read_bytes(), reused.stat().st_ino) == reused_before
+
+
+def test_prepare_rolls_back_file_published_before_publish_reports_failure(
+    project, make_image, tmp_path, monkeypatch
+):
+    make_image(sku_dir(project) / "01正面.jpg")
+    make_image(sku_dir(project) / "02背面.jpg")
+    assets = scan_sku_images(project, "KF1")
+    source_hashes = {asset.path: asset.sha256 for asset in assets}
+    run_dir = tmp_path / "run"
+    initial = prepare_api_images(assets, run_dir)
+    outputs = (*[item.api_path for item in (initial.frontal, *initial.references)], initial.first_frame)
+    reused = outputs[0]
+    reused_before = (reused.read_bytes(), reused.stat().st_ino)
+    for path in outputs[1:]:
+        path.unlink()
+    publish = assets_module._publish_exclusive
+
+    def publish_then_fail(temp_path, target_path):
+        publish(temp_path, target_path)
+        raise OSError("injected failure after publish")
+
+    monkeypatch.setattr(assets_module, "_publish_exclusive", publish_then_fail)
+
+    with pytest.raises(AssetError, match="衍生图片") as raised:
+        prepare_api_images(assets, run_dir)
+
+    assert isinstance(raised.value.__cause__, OSError)
+    assert (reused.read_bytes(), reused.stat().st_ino) == reused_before
+    assert all(not path.exists() for path in outputs[1:])
+    assert not list(run_dir.rglob("*.tmp-*"))
+    assert {path: digest(path) for path in source_hashes} == source_hashes
+
+
+def test_prepare_wraps_pillow_save_error_with_source_path_and_cause(project, make_image, tmp_path, monkeypatch):
+    front = make_image(sku_dir(project) / "01正面.webp")
+    make_image(sku_dir(project) / "02背面.jpg")
+    before = {path: digest(path) for path in (front, sku_dir(project) / "02背面.jpg")}
+    assets = scan_sku_images(project, "KF1")
+    save = Image.Image.save
+
+    def fail_png_save(image, fp, format=None, **params):
+        if format == "PNG":
+            raise OSError("injected Pillow save error")
+        return save(image, fp, format=format, **params)
+
+    monkeypatch.setattr(Image.Image, "save", fail_png_save)
+
+    with pytest.raises(AssetError, match="01正面.webp") as raised:
+        prepare_api_images(assets, tmp_path / "run")
+
+    assert isinstance(raised.value.__cause__, OSError)
+    assert {path: digest(path) for path in before} == before
+    assert not (tmp_path / "run").exists()
+
+
+def test_prepare_wraps_output_stat_error_with_path(project, make_image, tmp_path, monkeypatch):
+    front = make_image(sku_dir(project) / "01正面.jpg")
+    reference = make_image(sku_dir(project) / "02背面.jpg")
+    source_hashes = {path: digest(path) for path in (front, reference)}
+    assets = scan_sku_images(project, "KF1")
+    run_dir = tmp_path / "run"
+    lstat = Path.lstat
+
+    def fail_run_dir_stat(path):
+        if path == run_dir:
+            raise PermissionError("injected stat error")
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", fail_run_dir_stat)
+
+    with pytest.raises(AssetError, match="run") as raised:
+        prepare_api_images(assets, run_dir)
+
+    assert isinstance(raised.value.__cause__, PermissionError)
+    assert {path: digest(path) for path in source_hashes} == source_hashes
+    assert not run_dir.exists()
+
+
+def test_prepare_wraps_mkdir_error_with_output_path(project, make_image, tmp_path, monkeypatch):
+    front = make_image(sku_dir(project) / "01正面.jpg")
+    reference = make_image(sku_dir(project) / "02背面.jpg")
+    source_hashes = {path: digest(path) for path in (front, reference)}
+    assets = scan_sku_images(project, "KF1")
+    run_dir = tmp_path / "run"
+    mkdir = Path.mkdir
+
+    def fail_api_dir_mkdir(path, *args, **kwargs):
+        if path.name == "api_images":
+            raise PermissionError("injected mkdir error")
+        return mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", fail_api_dir_mkdir)
+
+    with pytest.raises(AssetError, match="api_images") as raised:
+        prepare_api_images(assets, run_dir)
+
+    assert isinstance(raised.value.__cause__, PermissionError)
+    assert {path: digest(path) for path in source_hashes} == source_hashes
+    assert not run_dir.exists()
+
+
+def test_prepare_closes_descriptor_and_removes_unique_temp_when_opening_temp_fails(
+    project, make_image, tmp_path, monkeypatch
+):
+    front = make_image(sku_dir(project) / "01正面.webp")
+    reference = make_image(sku_dir(project) / "02背面.jpg")
+    before = {path: digest(path) for path in (front, reference)}
+    assets = scan_sku_images(project, "KF1")
+    descriptors = []
+
+    def fail_fdopen(descriptor, *args, **kwargs):
+        descriptors.append(descriptor)
+        raise OSError("injected fdopen error")
+
+    monkeypatch.setattr(assets_module.os, "fdopen", fail_fdopen)
+
+    with pytest.raises(AssetError, match="临时文件") as raised:
+        prepare_api_images(assets, tmp_path / "run")
+
+    assert isinstance(raised.value.__cause__, OSError)
+    assert len(descriptors) == 1
+    with pytest.raises(OSError):
+        os.fstat(descriptors[0])
+    assert not list(tmp_path.rglob("*.tmp-*"))
+    assert not (tmp_path / "run").exists()
+    assert {path: digest(path) for path in before} == before
 
 
 def test_element_fingerprint_is_stable_across_run_directories_and_changes_with_source(tmp_path, make_image):

@@ -4,7 +4,9 @@ import hashlib
 import io
 import json
 import os
-from dataclasses import dataclass
+import stat
+import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -54,6 +56,7 @@ class ImageAsset:
     sha256: str
     width: int
     height: int
+    _snapshot: bytes | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -128,7 +131,10 @@ def prepare_api_images(assets: tuple[ImageAsset, ...], run_dir: Path) -> Prepare
     fronts = [asset for asset in ordered if asset.role == "frontal"]
     if len(fronts) != 1:
         raise AssetError("参考图必须恰好有一张正面图")
-    parents = {asset.path.parent.resolve() for asset in ordered}
+    try:
+        parents = {asset.path.parent.resolve() for asset in ordered}
+    except (OSError, RuntimeError) as exc:
+        raise AssetError(f"无法解析款号源素材目录：{ordered[0].path.parent}") from exc
     if len(parents) != 1:
         raise AssetError("一个款号的参考图必须来自同一文件夹")
 
@@ -139,10 +145,11 @@ def prepare_api_images(assets: tuple[ImageAsset, ...], run_dir: Path) -> Prepare
 
     prepared_payloads: list[tuple[ImageAsset, Path, bytes, str]] = []
     for index, asset in enumerate(all_assets, start=1):
+        validated_asset = _validated_snapshot(asset)
         current_hash = sha256_file(asset.path)
         if current_hash != asset.sha256:
             raise AssetError(f"源图在扫描后发生变化，请重新扫描：{asset.path}")
-        payload, suffix = _make_api_copy(asset)
+        payload, suffix = _make_api_copy(validated_asset)
         if sha256_file(asset.path) != current_hash:
             raise AssetError(f"源图在扫描后发生变化，请重新扫描：{asset.path}")
         if suffix.lower() not in API_SUFFIXES:
@@ -154,12 +161,14 @@ def prepare_api_images(assets: tuple[ImageAsset, ...], run_dir: Path) -> Prepare
         prepared_payloads.append((asset, api_path, payload, hashlib.sha256(payload).hexdigest()))
 
     frontal_payload = prepared_payloads[0][2]
-    first_frame_bytes = _make_first_frame(frontal_payload)
+    first_frame_bytes = _make_first_frame(frontal_payload, frontal_asset.path)
     first_frame_path = Path(run_dir) / f"first-frame-{frontal_asset.sha256[:12]}.png"
-
-    for _, api_path, payload, _ in prepared_payloads:
-        _atomic_write(api_path, payload)
-    _atomic_write(first_frame_path, first_frame_bytes)
+    outputs = tuple((api_path, payload) for _, api_path, payload, _ in prepared_payloads) + (
+        (first_frame_path, first_frame_bytes),
+    )
+    output_paths = tuple(path for path, _ in outputs)
+    _check_output_safety(ordered, Path(run_dir), output_paths)
+    _publish_outputs(ordered, Path(run_dir), outputs)
 
     prepared_images = tuple(
         PreparedImage(
@@ -231,9 +240,98 @@ def _validate_sku(sku: str) -> None:
         raise AssetError("款号必须是有效的 Windows 单级目录名")
 
 
+def _check_output_safety(
+    assets: tuple[ImageAsset, ...], run_dir: Path, output_paths: tuple[Path, ...]
+) -> None:
+    if ".." in run_dir.parts or any(".." in path.parts for path in output_paths):
+        raise AssetError(f"输出路径包含父目录跳转，拒绝写入：{run_dir}")
+
+    _reject_reparse_components(run_dir)
+    for output_path in output_paths:
+        _reject_reparse_components(output_path)
+
+    try:
+        source_dir = assets[0].path.parent.resolve(strict=True)
+        output_root = run_dir.resolve(strict=False)
+        resolved_outputs = tuple(path.resolve(strict=False) for path in output_paths)
+    except (OSError, RuntimeError) as exc:
+        raise AssetError(f"无法安全解析输出路径：{run_dir}") from exc
+
+    if _paths_overlap(source_dir, output_root):
+        raise AssetError(f"输出路径与款号源素材目录重合或包含源目录，拒绝写入：{run_dir}")
+
+    source_files = tuple(asset.path for asset in assets)
+    for source in source_files:
+        try:
+            source_resolved = source.resolve(strict=True)
+            if _same_existing_file(run_dir, source) or _is_within(source_resolved, output_root):
+                raise AssetError(f"输出路径与源素材文件重合，拒绝写入：{run_dir}")
+            for output_path, resolved_output in zip(output_paths, resolved_outputs, strict=True):
+                if (
+                    resolved_output == source_resolved
+                    or _is_within(resolved_output, source_dir)
+                    or _same_existing_file(output_path, source)
+                ):
+                    raise AssetError(f"衍生输出路径与源素材文件重合，拒绝写入：{output_path}")
+        except (OSError, RuntimeError) as exc:
+            raise AssetError(f"无法核对源素材与输出路径：{source}") from exc
+
+    try:
+        if run_dir.exists() and not run_dir.is_dir():
+            raise AssetError(f"输出路径不是文件夹，拒绝写入：{run_dir}")
+    except OSError as exc:
+        raise AssetError(f"无法检查输出路径：{run_dir}") from exc
+
+
+def _reject_reparse_components(path: Path) -> None:
+    if ".." in path.parts:
+        raise AssetError(f"输出路径包含父目录跳转，拒绝写入：{path}")
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    components = tuple(reversed((absolute, *absolute.parents)))
+    for component in components:
+        try:
+            metadata = component.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise AssetError(f"无法检查输出路径组件：{component}") from exc
+        attributes = getattr(metadata, "st_file_attributes", 0)
+        if stat.S_ISLNK(metadata.st_mode) or attributes & 0x400:
+            raise AssetError(f"输出路径经过符号链接或 Windows 重解析点，拒绝写入：{component}")
+
+
+def _paths_overlap(first: Path, second: Path) -> bool:
+    return _is_within(first, second) or _is_within(second, first)
+
+
+def _is_within(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _same_existing_file(first: Path, second: Path) -> bool:
+    try:
+        return os.path.samefile(first, second)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise AssetError(f"无法比较文件路径：{first}") from exc
+
+
 def _inspect_image(path: Path, role: str) -> ImageAsset:
     try:
-        with Image.open(path) as image:
+        snapshot = path.read_bytes()
+    except OSError as exc:
+        raise AssetError(f"无法读取图片文件：{path}") from exc
+    return _inspect_snapshot(path, role, snapshot)
+
+
+def _inspect_snapshot(path: Path, role: str, snapshot: bytes) -> ImageAsset:
+    try:
+        with Image.open(io.BytesIO(snapshot)) as image:
             image_format = image.format
             width, height = image.size
             image.verify()
@@ -249,60 +347,89 @@ def _inspect_image(path: Path, role: str) -> ImageAsset:
     if not MIN_RATIO <= ratio <= MAX_RATIO:
         raise AssetError(f"图片长宽比例必须在 1:2.5 到 2.5:1 之间：{path}")
 
-    return ImageAsset(path=path, role=role, sha256=sha256_file(path), width=width, height=height)
+    return ImageAsset(
+        path=path,
+        role=role,
+        sha256=hashlib.sha256(snapshot).hexdigest(),
+        width=width,
+        height=height,
+        _snapshot=snapshot,
+    )
+
+
+def _validated_snapshot(asset: ImageAsset) -> ImageAsset:
+    if asset._snapshot is None:
+        validated = _inspect_image(asset.path, asset.role)
+    else:
+        validated = _inspect_snapshot(asset.path, asset.role, asset._snapshot)
+    if (
+        validated.sha256 != asset.sha256
+        or validated.width != asset.width
+        or validated.height != asset.height
+        or validated.role != asset.role
+    ):
+        raise AssetError(f"扫描图片记录与其已校验内容不一致：{asset.path}")
+    return validated
 
 
 def _make_api_copy(asset: ImageAsset) -> tuple[bytes, str]:
     source_suffix = asset.path.suffix.lower()
     try:
-        with Image.open(asset.path) as opened:
+        snapshot = asset._snapshot
+        if snapshot is None:
+            snapshot = _validated_snapshot(asset)._snapshot
+        if snapshot is None:
+            raise AssetError(f"无法取得已校验的图片快照：{asset.path}")
+        with Image.open(io.BytesIO(snapshot)) as opened:
             image = ImageOps.exif_transpose(opened).copy()
     except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
         raise AssetError(f"图片无法读取或已损坏：{asset.path}") from exc
 
-    if asset.path.stat().st_size > MAX_BYTES:
+    if len(snapshot) > MAX_BYTES:
         return _compress_as_jpeg(image, asset.path), ".jpg"
 
     if source_suffix == ".webp":
-        buffer = io.BytesIO()
-        image.save(buffer, format="PNG", optimize=True)
-        payload = buffer.getvalue()
+        try:
+            buffer = io.BytesIO()
+            image.save(buffer, format="PNG", optimize=True)
+            payload = buffer.getvalue()
+        except OSError as exc:
+            raise AssetError(f"无法将图片转换为 PNG：{asset.path}") from exc
         if len(payload) > MAX_BYTES:
             return _compress_as_jpeg(image, asset.path), ".jpg"
         return payload, ".png"
 
-    try:
-        payload = asset.path.read_bytes()
-    except OSError as exc:
-        raise AssetError(f"无法读取图片文件：{asset.path}") from exc
-    return payload, source_suffix
+    return snapshot, source_suffix
 
 
 def _compress_as_jpeg(image: Image.Image, source_path: Path) -> bytes:
-    rgb = _to_rgb(image)
-    width, height = rgb.size
-    longest_side = max(width, height)
-    scales = [1.0]
-    current_long = longest_side
-    while current_long > 1080:
-        next_long = max(1080, int(current_long * 0.85))
-        if next_long == current_long:
-            break
-        current_long = next_long
-        scales.append(current_long / longest_side)
+    try:
+        rgb = _to_rgb(image)
+        width, height = rgb.size
+        longest_side = max(width, height)
+        scales = [1.0]
+        current_long = longest_side
+        while current_long > 1080:
+            next_long = max(1080, int(current_long * 0.85))
+            if next_long == current_long:
+                break
+            current_long = next_long
+            scales.append(current_long / longest_side)
 
-    for scale in scales:
-        if scale == 1.0:
-            candidate = rgb
-        else:
-            size = (max(1, round(width * scale)), max(1, round(height * scale)))
-            candidate = rgb.resize(size, Image.Resampling.LANCZOS)
-        for quality in _JPEG_QUALITY_STEPS:
-            buffer = io.BytesIO()
-            candidate.save(buffer, format="JPEG", quality=quality, optimize=True, progressive=True)
-            payload = buffer.getvalue()
-            if len(payload) <= MAX_BYTES:
-                return payload
+        for scale in scales:
+            if scale == 1.0:
+                candidate = rgb
+            else:
+                size = (max(1, round(width * scale)), max(1, round(height * scale)))
+                candidate = rgb.resize(size, Image.Resampling.LANCZOS)
+            for quality in _JPEG_QUALITY_STEPS:
+                buffer = io.BytesIO()
+                candidate.save(buffer, format="JPEG", quality=quality, optimize=True, progressive=True)
+                payload = buffer.getvalue()
+                if len(payload) <= MAX_BYTES:
+                    return payload
+    except OSError as exc:
+        raise AssetError(f"无法压缩图片：{source_path}") from exc
 
     raise AssetError(
         f"无法将图片压缩到 10 MB 以内，且不能把长边缩到 1080 像素以下：{source_path}"
@@ -317,23 +444,24 @@ def _to_rgb(image: Image.Image) -> Image.Image:
     return image.convert("RGB")
 
 
-def _make_first_frame(payload: bytes) -> bytes:
+def _make_first_frame(payload: bytes, source_path: Path) -> bytes:
     try:
         with Image.open(io.BytesIO(payload)) as opened:
             image = ImageOps.exif_transpose(opened).copy()
+        rgb = _to_rgb(image)
+        background = _corner_median(rgb)
+        fitted = ImageOps.contain(rgb, FIRST_FRAME_SIZE, method=Image.Resampling.LANCZOS)
+        canvas = Image.new("RGB", FIRST_FRAME_SIZE, background)
+        offset = (
+            (FIRST_FRAME_SIZE[0] - fitted.width) // 2,
+            (FIRST_FRAME_SIZE[1] - fitted.height) // 2,
+        )
+        canvas.paste(fitted, offset)
+        buffer = io.BytesIO()
+        canvas.save(buffer, format="PNG", optimize=True)
+        return buffer.getvalue()
     except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
-        raise AssetError("无法从正面参考图制作首帧") from exc
-
-    rgb = _to_rgb(image)
-    background = _corner_median(rgb)
-    fitted = ImageOps.contain(rgb, FIRST_FRAME_SIZE, method=Image.Resampling.LANCZOS)
-    canvas = Image.new("RGB", FIRST_FRAME_SIZE, background)
-    offset = ((FIRST_FRAME_SIZE[0] - fitted.width) // 2, (FIRST_FRAME_SIZE[1] - fitted.height) // 2)
-    canvas.paste(fitted, offset)
-
-    buffer = io.BytesIO()
-    canvas.save(buffer, format="PNG", optimize=True)
-    return buffer.getvalue()
+        raise AssetError(f"无法从正面参考图制作首帧：{source_path}") from exc
 
 
 def _corner_median(image: Image.Image) -> tuple[int, int, int]:
@@ -347,18 +475,190 @@ def _corner_median(image: Image.Image) -> tuple[int, int, int]:
     return tuple((values[1] + values[2]) // 2 for values in channels)
 
 
-def _atomic_write(path: Path, payload: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_name(f".{path.name}.tmp")
+def _publish_outputs(
+    assets: tuple[ImageAsset, ...],
+    run_dir: Path,
+    outputs: tuple[tuple[Path, bytes], ...],
+) -> None:
+    output_paths = tuple(path for path, _ in outputs)
+    expected_hashes = {path: hashlib.sha256(payload).hexdigest() for path, payload in outputs}
+    reusable: set[Path] = set()
+    for path, _ in outputs:
+        if _existing_output_matches(path, expected_hashes[path], assets):
+            reusable.add(path)
+
+    needed = tuple((path, payload) for path, payload in outputs if path not in reusable)
+    if not needed:
+        return
+
+    created_dirs: list[Path] = []
+    staged: list[tuple[Path, Path, str]] = []
+    published: list[tuple[Path, tuple[int, int]]] = []
+    succeeded = False
+    current_path = needed[0][0]
     try:
-        with temp_path.open("wb") as stream:
+        for directory in dict.fromkeys(path.parent for path, _ in needed):
+            _ensure_directory(directory, created_dirs)
+        _check_output_safety(assets, run_dir, output_paths)
+        for path, payload in needed:
+            current_path = path
+            if _existing_output_matches(path, expected_hashes[path], assets):
+                reusable.add(path)
+                continue
+            temp_path, identity = _write_unique_temp(path, payload)
+            staged.append((temp_path, path, identity))
+
+        for temp_path, path, identity in staged:
+            current_path = path
+            _check_output_safety(assets, run_dir, output_paths)
+            published.append((path, identity))
+            try:
+                _publish_exclusive(temp_path, path)
+            except FileExistsError:
+                if _existing_output_matches(path, expected_hashes[path], assets):
+                    _remove_temp(temp_path)
+                    continue
+                raise AssetError(f"现有输出内容冲突，已保留原文件：{path}")
+            _remove_temp(temp_path)
+        succeeded = True
+    except OSError as exc:
+        raise AssetError(f"无法保存衍生图片：{current_path}") from exc
+    finally:
+        if not succeeded:
+            for temp_path, _, _ in staged:
+                _remove_temp(temp_path)
+            for path, identity in reversed(published):
+                _remove_owned_file(path, identity)
+            for directory in reversed(created_dirs):
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
+
+
+def _existing_output_matches(
+    path: Path, expected_hash: str, assets: tuple[ImageAsset, ...]
+) -> bool:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise AssetError(f"无法检查现有衍生输出：{path}") from exc
+
+    if stat.S_ISLNK(metadata.st_mode) or getattr(metadata, "st_file_attributes", 0) & 0x400:
+        raise AssetError(f"衍生输出不能是链接或重解析点：{path}")
+    if not stat.S_ISREG(metadata.st_mode):
+        raise AssetError(f"现有输出不是普通文件，已保留原内容：{path}")
+    if any(_same_existing_file(path, asset.path) for asset in assets):
+        raise AssetError(f"衍生输出与源素材文件别名相同，拒绝写入：{path}")
+    if sha256_file(path) != expected_hash:
+        raise AssetError(f"现有输出内容冲突，已保留原文件：{path}")
+    return True
+
+
+def _ensure_directory(path: Path, created_dirs: list[Path]) -> None:
+    missing: list[Path] = []
+    current = path
+    while True:
+        try:
+            metadata = current.lstat()
+        except FileNotFoundError:
+            missing.append(current)
+            if current.parent == current:
+                raise AssetError(f"无法定位输出文件夹：{path}")
+            current = current.parent
+            continue
+        except OSError as exc:
+            raise AssetError(f"无法检查输出文件夹：{current}") from exc
+        if stat.S_ISLNK(metadata.st_mode) or getattr(metadata, "st_file_attributes", 0) & 0x400:
+            raise AssetError(f"输出文件夹经过链接或重解析点：{current}")
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise AssetError(f"输出路径组件不是文件夹：{current}")
+        break
+
+    for directory in reversed(missing):
+        try:
+            directory.mkdir()
+            created_dirs.append(directory)
+        except FileExistsError:
+            try:
+                metadata = directory.lstat()
+            except OSError as exc:
+                raise AssetError(f"无法检查输出文件夹：{directory}") from exc
+            if (
+                not stat.S_ISDIR(metadata.st_mode)
+                or stat.S_ISLNK(metadata.st_mode)
+                or getattr(metadata, "st_file_attributes", 0) & 0x400
+            ):
+                raise AssetError(f"输出文件夹路径冲突，拒绝写入：{directory}")
+        except OSError as exc:
+            raise AssetError(f"无法创建输出文件夹：{directory}") from exc
+
+
+def _write_unique_temp(target: Path, payload: bytes) -> tuple[Path, tuple[int, int]]:
+    descriptor: int | None = None
+    temp_path: Path | None = None
+    succeeded = False
+    try:
+        descriptor, raw_path = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp-", dir=target.parent
+        )
+        temp_path = Path(raw_path)
+        stream = None
+        try:
+            stream = os.fdopen(descriptor, "wb")
+        finally:
+            if stream is None:
+                unowned_descriptor = descriptor
+                descriptor = None
+                os.close(unowned_descriptor)
+        descriptor = None
+        with stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp_path, path)
+        identity = _file_identity(temp_path)
+        succeeded = True
+        return temp_path, identity
     except OSError as exc:
-        try:
-            temp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise AssetError(f"无法保存衍生图片：{path}") from exc
+        raise AssetError(f"无法创建衍生图片临时文件：{target}") from exc
+    finally:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        if not succeeded and temp_path is not None:
+            _remove_temp(temp_path)
+
+
+def _publish_exclusive(temp_path: Path, target: Path) -> None:
+    if os.name == "nt":
+        os.rename(temp_path, target)
+    else:
+        os.link(temp_path, target)
+
+
+def _file_identity(path: Path) -> tuple[int, int]:
+    try:
+        metadata = path.lstat()
+    except OSError as exc:
+        raise AssetError(f"无法检查衍生图片临时文件：{path}") from exc
+    return metadata.st_dev, metadata.st_ino
+
+
+def _remove_temp(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _remove_owned_file(path: Path, identity: tuple[int, int]) -> None:
+    try:
+        metadata = path.lstat()
+        if (metadata.st_dev, metadata.st_ino) == identity:
+            path.unlink()
+    except OSError:
+        pass

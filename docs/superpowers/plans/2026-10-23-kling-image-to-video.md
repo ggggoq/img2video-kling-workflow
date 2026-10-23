@@ -466,10 +466,24 @@ def test_jwt_claims_are_short_lived():
     claims = jwt.decode(token, "sk", algorithms=["HS256"], options={"verify_exp": False, "verify_nbf": False})
     assert claims == {"iss": "ak", "exp": 1_800_001_800, "nbf": 1_799_999_995}
 
-def test_create_element_uses_all_ordered_references(fake_http, prepared):
-    client = KlingClient("https://api-beijing.klingai.com", token_provider=lambda: "jwt", http=fake_http)
+def test_create_element_uses_all_ordered_references(prepared):
+    requests = []
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={
+            "code": 0, "message": "SUCCEED", "request_id": "req-safe",
+            "data": {"task_id": "task-1", "task_status": "submitted",
+                     "task_info": {"external_task_id": "element-run-1"}},
+        }, request=request)
+    transport = httpx.MockTransport(handler)
+    client = KlingClient(
+        "https://api-beijing.klingai.com",
+        token_provider=lambda: "jwt",
+        api_transport=transport,
+        download_transport=httpx.MockTransport(handler),
+    )
     client.create_element(prepared, "KF1", "element-run-1")
-    body = fake_http.last_request.json()
+    body = json.loads(requests[-1].content)
     assert body["reference_type"] == "image_refer"
     assert len(body["element_image_list"]["refer_images"]) == len(prepared.references)
     assert body["tag_list"] == [{"tag_id": "o_105"}]
@@ -515,7 +529,7 @@ The client must centralize safe request handling:
 def _request(self, method: str, path: str, **kwargs: object) -> dict[str, object]:
     headers = {"Authorization": f"Bearer {self._token_provider()}", "Content-Type": "application/json"}
     try:
-        response = self._http.request(method, f"{self.base_url}{path}", headers=headers, **kwargs)
+        response = self._api_client.request(method, f"{self.base_url}{path}", headers=headers, **kwargs)
         response.raise_for_status()
         payload = response.json()
     except httpx.HTTPError as exc:

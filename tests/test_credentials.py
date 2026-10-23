@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 
 import pytest
 
@@ -25,6 +27,153 @@ class FakeKeyring:
         self.entries.pop((service, username), None)
 
 
+def test_incomplete_marker_is_verified_before_either_credential_changes(monkeypatch):
+    import kling_workflow.credentials as credentials_module
+
+    class RecordingKeyring(FakeKeyring):
+        def __init__(self):
+            super().__init__()
+            self.events: list[tuple[str, str, str | None]] = []
+
+        def get_password(self, service, username):
+            value = super().get_password(service, username)
+            self.events.append(("read", username, value))
+            return value
+
+        def set_password(self, service, username, password):
+            self.events.append(("write", username, password))
+            super().set_password(service, username, password)
+
+        def delete_password(self, service, username):
+            self.events.append(("delete", username, None))
+            super().delete_password(service, username)
+
+    inputs = iter(("new-ak", "new-sk"))
+    monkeypatch.setattr(credentials_module.getpass, "getpass", lambda _prompt: next(inputs))
+    keyring = RecordingKeyring()
+
+    CredentialStore(keyring).set_interactive()
+
+    state_writes = [i for i, event in enumerate(keyring.events) if event[:2] == ("write", "credential-state")]
+    access_writes = [i for i, event in enumerate(keyring.events) if event[:2] == ("write", "access-key")]
+    secret_writes = [i for i, event in enumerate(keyring.events) if event[:2] == ("write", "secret-key")]
+    assert len(state_writes) == 1
+    assert state_writes[0] < access_writes[0] < secret_writes[0]
+    assert any(event == ("read", "credential-state", "␞KLING_WORKFLOW_CREDENTIAL_PAIR_INCOMPLETE␞") for event in keyring.events[:access_writes[0]])
+    state_delete = next(
+        i for i, event in enumerate(keyring.events) if event[:2] == ("delete", "credential-state")
+    )
+    assert ("read", "access-key", "new-ak") in keyring.events[:state_delete]
+    assert ("read", "secret-key", "new-sk") in keyring.events[:state_delete]
+    assert CredentialStore(keyring).read() == ("new-ak", "new-sk")
+
+
+def test_new_store_refuses_pair_after_post_marker_write_is_interrupted(monkeypatch):
+    import kling_workflow.credentials as credentials_module
+
+    class GoesReadOnlyAfterAccessWrite(FakeKeyring):
+        def __init__(self):
+            super().__init__({
+                ("可灵图生视频", "access-key"): "old-ak",
+                ("可灵图生视频", "secret-key"): "old-sk",
+            })
+            self.read_only = False
+
+        def set_password(self, service, username, password):
+            if username == "credential-state":
+                super().set_password(service, username, password)
+                return
+            if self.read_only:
+                raise KeyboardInterrupt("backend interrupted")
+            super().set_password(service, username, password)
+            if username == "access-key" and password == "new-ak":
+                self.read_only = True
+
+        def delete_password(self, service, username):
+            raise RuntimeError("backend is read-only")
+
+    inputs = iter(("new-ak", "new-sk"))
+    monkeypatch.setattr(credentials_module.getpass, "getpass", lambda _prompt: next(inputs))
+    keyring = GoesReadOnlyAfterAccessWrite()
+
+    caught: BaseException | None = None
+    try:
+        CredentialStore(keyring).set_interactive()
+    except BaseException as exc:
+        caught = exc
+    assert isinstance(caught, CredentialError)
+
+    recovered = CredentialStore(keyring)
+    assert recovered.status() == {"access-key": "ABSENT", "secret-key": "ABSENT"}
+    with pytest.raises(CredentialError):
+        recovered.read()
+
+
+def test_marker_write_that_commits_then_raises_never_starts_key_write(monkeypatch):
+    import kling_workflow.credentials as credentials_module
+
+    class MarkerWriteRaisesAfterCommit(FakeKeyring):
+        def set_password(self, service, username, password):
+            super().set_password(service, username, password)
+            if username == "credential-state":
+                raise KeyboardInterrupt("write confirmed ambiguously")
+
+    inputs = iter(("new-ak", "new-sk"))
+    monkeypatch.setattr(credentials_module.getpass, "getpass", lambda _prompt: next(inputs))
+    keyring = MarkerWriteRaisesAfterCommit()
+
+    caught: BaseException | None = None
+    try:
+        CredentialStore(keyring).set_interactive()
+    except BaseException as exc:
+        caught = exc
+    assert isinstance(caught, CredentialError)
+
+    assert ("可灵图生视频", "access-key") not in keyring.entries
+    assert ("可灵图生视频", "secret-key") not in keyring.entries
+    recovered = CredentialStore(keyring)
+    assert recovered.status() == {"access-key": "ABSENT", "secret-key": "ABSENT"}
+    with pytest.raises(CredentialError):
+        recovered.read()
+
+
+def test_transaction_marker_and_credentials_never_enter_public_status_or_logs(caplog):
+    from kling_workflow.credentials import (
+        STATE_USER,
+        _INCOMPLETE_MARKER,
+    )
+
+    assert STATE_USER == "credential-state"
+    assert _INCOMPLETE_MARKER == "␞KLING_WORKFLOW_CREDENTIAL_PAIR_INCOMPLETE␞"
+
+    keyring = FakeKeyring(
+        {
+            ("可灵图生视频", "credential-state"): _INCOMPLETE_MARKER,
+            ("可灵图生视频", "access-key"): "private-ak-for-redaction-test",
+            ("可灵图生视频", "secret-key"): "private-sk-for-redaction-test",
+        }
+    )
+    caplog.set_level(logging.DEBUG)
+    store = CredentialStore(keyring)
+    status = store.status()
+    status_json = json.dumps(status, ensure_ascii=False)
+
+    with pytest.raises(CredentialError) as caught:
+        store.read()
+
+    public_text = status_json + repr(status) + str(caught.value)
+    assert json.loads(status_json) == {"access-key": "ABSENT", "secret-key": "ABSENT"}
+    assert set(json.loads(status_json)) == {"access-key", "secret-key"}
+    assert "credential-state" not in json.loads(status_json)
+    for value in (
+        _INCOMPLETE_MARKER,
+        "private-ak-for-redaction-test",
+        "private-sk-for-redaction-test",
+    ):
+        assert value not in public_text
+        assert all(value not in record.getMessage() for record in caplog.records)
+
+
 def test_status_reports_presence_without_returning_credential_values():
     keyring = FakeKeyring(
         {
@@ -40,6 +189,7 @@ def test_status_reports_presence_without_returning_credential_values():
     assert "actual-ak" not in repr(status)
     assert "actual-sk" not in repr(status)
     assert keyring.reads == [
+        ("可灵图生视频", "credential-state"),
         ("可灵图生视频", "access-key"),
         ("可灵图生视频", "secret-key"),
     ]
@@ -89,9 +239,11 @@ def test_interactive_setup_writes_only_to_the_fixed_keyring_entries(monkeypatch,
     CredentialStore(keyring).set_interactive()
 
     assert keyring.writes == [
+        ("可灵图生视频", "credential-state", credentials_module._INCOMPLETE_MARKER),
         ("可灵图生视频", "access-key", "hidden-ak"),
         ("可灵图生视频", "secret-key", "hidden-sk"),
     ]
+    assert ("可灵图生视频", "credential-state") not in keyring.entries
     assert len(prompts) == 2
     output = capsys.readouterr().out
     assert "hidden-ak" not in output
@@ -150,7 +302,7 @@ def test_interactive_cancel_or_eof_fails_before_writing(monkeypatch, exception_t
     assert keyring.writes == []
 
 
-def test_second_keyring_write_failure_rolls_back_original_pair(monkeypatch):
+def test_second_keyring_write_failure_keeps_marker_and_blocks_mixed_pair(monkeypatch):
     import kling_workflow.credentials as credentials_module
 
     class FailingSecondWrite(FakeKeyring):
@@ -171,12 +323,15 @@ def test_second_keyring_write_failure_rolls_back_original_pair(monkeypatch):
     with pytest.raises(CredentialError) as caught:
         CredentialStore(keyring).set_interactive()
 
-    assert keyring.entries == {
-        ("可灵图生视频", "access-key"): "old-ak",
-        ("可灵图生视频", "secret-key"): "old-sk",
-    }
+    assert keyring.entries[("可灵图生视频", "access-key")] == "new-ak"
+    assert keyring.entries[("可灵图生视频", "secret-key")] == "old-sk"
+    assert keyring.entries[("可灵图生视频", "credential-state")] == credentials_module._INCOMPLETE_MARKER
     assert "old-ak" not in str(caught.value)
     assert "new-sk" not in str(caught.value)
+    recovered = CredentialStore(keyring)
+    assert recovered.status() == {"access-key": "ABSENT", "secret-key": "ABSENT"}
+    with pytest.raises(CredentialError):
+        recovered.read()
 
 
 def test_second_write_failure_preserves_a_preexisting_partial_pair(monkeypatch):
@@ -196,11 +351,13 @@ def test_second_write_failure_preserves_a_preexisting_partial_pair(monkeypatch):
     with pytest.raises(CredentialError):
         store.set_interactive()
 
-    assert keyring.entries == {("可灵图生视频", "access-key"): "old-ak"}
-    assert store.status() == {"access-key": "PRESENT", "secret-key": "ABSENT"}
+    assert keyring.entries[("可灵图生视频", "credential-state")] == credentials_module._INCOMPLETE_MARKER
+    assert store.status() == {"access-key": "ABSENT", "secret-key": "ABSENT"}
+    with pytest.raises(CredentialError):
+        CredentialStore(keyring).read()
 
 
-def test_first_write_that_mutates_then_raises_is_also_rolled_back(monkeypatch):
+def test_first_write_that_mutates_then_raises_keeps_cross_instance_lock(monkeypatch):
     import kling_workflow.credentials as credentials_module
 
     class MutatingFirstWrite(FakeKeyring):
@@ -223,14 +380,14 @@ def test_first_write_that_mutates_then_raises_is_also_rolled_back(monkeypatch):
     with pytest.raises(CredentialError):
         store.set_interactive()
 
-    assert keyring.entries == {
-        ("可灵图生视频", "access-key"): "old-ak",
-        ("可灵图生视频", "secret-key"): "old-sk",
-    }
-    assert store.status() == {"access-key": "PRESENT", "secret-key": "PRESENT"}
+    assert keyring.entries[("可灵图生视频", "access-key")] == "new-ak"
+    assert keyring.entries[("可灵图生视频", "secret-key")] == "old-sk"
+    assert store.status() == {"access-key": "ABSENT", "secret-key": "ABSENT"}
+    with pytest.raises(CredentialError):
+        CredentialStore(keyring).read()
 
 
-def test_second_write_failure_without_prior_pair_removes_first_new_key(monkeypatch):
+def test_second_write_failure_without_prior_pair_remains_unavailable(monkeypatch):
     import kling_workflow.credentials as credentials_module
 
     class FailingSecretWrite(FakeKeyring):
@@ -249,10 +406,15 @@ def test_second_write_failure_without_prior_pair_removes_first_new_key(monkeypat
     with pytest.raises(CredentialError):
         CredentialStore(keyring).set_interactive()
 
-    assert keyring.entries == {}
+    assert keyring.entries[("可灵图生视频", "access-key")] == "new-ak"
+    assert keyring.entries[("可灵图生视频", "credential-state")] == credentials_module._INCOMPLETE_MARKER
+    recovered = CredentialStore(keyring)
+    assert recovered.status() == {"access-key": "ABSENT", "secret-key": "ABSENT"}
+    with pytest.raises(CredentialError):
+        recovered.read()
 
 
-def test_rollback_failure_is_reported_and_store_does_not_report_complete(monkeypatch):
+def test_second_write_failure_is_locked_before_rollback_or_delete_is_needed(monkeypatch):
     import kling_workflow.credentials as credentials_module
 
     class FailingRollback(FakeKeyring):
@@ -282,7 +444,8 @@ def test_rollback_failure_is_reported_and_store_does_not_report_complete(monkeyp
     with pytest.raises(CredentialError) as caught:
         store.set_interactive()
 
-    assert "状态不完整" in str(caught.value)
+    assert "状态已锁定" in str(caught.value)
+    assert keyring.entries[("可灵图生视频", "credential-state")] == credentials_module._INCOMPLETE_MARKER
     assert store.status() == {"access-key": "ABSENT", "secret-key": "ABSENT"}
     recovered_store = CredentialStore(keyring)
     assert recovered_store.status() == {"access-key": "ABSENT", "secret-key": "ABSENT"}

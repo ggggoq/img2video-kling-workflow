@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 from contextlib import closing
+from contextlib import contextmanager
+from contextvars import ContextVar
 import ipaddress
 import httpx
 import json
@@ -11,6 +13,8 @@ import re
 import socket
 import stat
 import tempfile
+import threading
+import traceback
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,6 +38,18 @@ _URL_PATTERN = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
 _LONG_BASE64_PATTERN = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{80,}={0,2}(?![A-Za-z0-9+/])")
 _REPARSE_POINT_ATTRIBUTE = 0x400
 _DEFAULT_MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024
+_HTTP_LOGGER_NAMES = (
+    "httpx",
+    "httpcore.connection",
+    "httpcore.http11",
+    "httpcore.http2",
+    "httpcore.proxy",
+    "httpcore.socks",
+)
+_HTTP_LOG_CONTEXT: ContextVar[frozenset[str] | None] = ContextVar(
+    "kling_http_log_redaction", default=None
+)
+_HTTP_LOG_FILTER_LOCK = threading.RLock()
 
 
 class KlingError(RuntimeError):
@@ -88,22 +104,55 @@ class _DirectorySnapshot:
     identities: tuple[tuple[Path, tuple[int, int]], ...]
 
 
-class _HttpxLogSanitizer(logging.Filter):
+class _RequestLogSanitizer(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
+        sensitive_values = _HTTP_LOG_CONTEXT.get()
+        if not sensitive_values:
+            return True
         try:
             rendered = record.getMessage()
         except Exception:
             return True
-        redacted = _URL_PATTERN.sub("[已隐藏下载链接]", rendered)
+        redacted = _redact_log_text(rendered, sensitive_values)
         if redacted != rendered:
             record.msg = redacted
             record.args = ()
+        if record.exc_info:
+            try:
+                exception_text = "".join(traceback.format_exception(*record.exc_info))
+                record.exc_text = _redact_log_text(exception_text, sensitive_values)
+                record.exc_info = None
+            except Exception:
+                record.exc_text = "[异常详情已隐藏]"
+                record.exc_info = None
+        if record.stack_info:
+            record.stack_info = _redact_log_text(record.stack_info, sensitive_values)
         return True
 
 
-_httpx_logger = logging.getLogger("httpx")
-if not any(isinstance(item, _HttpxLogSanitizer) for item in _httpx_logger.filters):
-    _httpx_logger.addFilter(_HttpxLogSanitizer())
+def _redact_log_text(value: str, sensitive_values: Iterable[str]) -> str:
+    redacted = value
+    for sensitive in sorted((item for item in sensitive_values if item), key=len, reverse=True):
+        redacted = redacted.replace(sensitive, "[已隐藏敏感信息]")
+    return _URL_PATTERN.sub("[已隐藏下载链接]", redacted)
+
+
+@contextmanager
+def _redact_transport_logs(sensitive_values: Iterable[str]):
+    context_values = frozenset(value for value in sensitive_values if value)
+    context_token = _HTTP_LOG_CONTEXT.set(context_values)
+    sanitizer = _RequestLogSanitizer()
+    loggers = [logging.getLogger(name) for name in _HTTP_LOGGER_NAMES]
+    with _HTTP_LOG_FILTER_LOCK:
+        for logger in loggers:
+            logger.addFilter(sanitizer)
+    try:
+        yield
+    finally:
+        with _HTTP_LOG_FILTER_LOCK:
+            for logger in loggers:
+                logger.removeFilter(sanitizer)
+        _HTTP_LOG_CONTEXT.reset(context_token)
 
 
 class KlingClient:
@@ -112,7 +161,8 @@ class KlingClient:
         base_url: str = BASE_URL,
         *,
         token_provider: Callable[[], str],
-        http: object | None = None,
+        api_transport: httpx.BaseTransport | None = None,
+        download_transport: httpx.BaseTransport | None = None,
         host_resolver: Callable[[str], Iterable[str]] | None = None,
         max_download_bytes: int = _DEFAULT_MAX_DOWNLOAD_BYTES,
     ) -> None:
@@ -120,7 +170,35 @@ class KlingClient:
             raise KlingError("可灵 API 地址必须使用固定的北京域名")
         self.base_url = BASE_URL
         self._token_provider = token_provider
-        self._http = http if http is not None else httpx.Client()
+        for name, transport in (
+            ("API", api_transport),
+            ("下载", download_transport),
+        ):
+            if transport is not None and not isinstance(transport, httpx.BaseTransport):
+                raise KlingError(f"可灵{name}依赖必须是低层 HTTP transport")
+        self._api_client = httpx.Client(
+            auth=None,
+            cookies=None,
+            headers=None,
+            event_hooks=None,
+            trust_env=False,
+            proxy=None,
+            mounts=None,
+            follow_redirects=False,
+            transport=api_transport,
+        )
+        self._download_client = httpx.Client(
+            auth=None,
+            cookies=None,
+            headers=None,
+            event_hooks=None,
+            trust_env=False,
+            proxy=None,
+            mounts=None,
+            follow_redirects=False,
+            limits=httpx.Limits(max_keepalive_connections=0),
+            transport=download_transport,
+        )
         if (
             not isinstance(max_download_bytes, int)
             or isinstance(max_download_bytes, bool)
@@ -129,6 +207,10 @@ class KlingClient:
             raise KlingError("可灵下载体积上限必须为正整数")
         self._max_download_bytes = max_download_bytes
         self._host_resolver = _system_host_resolver if host_resolver is None else host_resolver
+
+    def close(self) -> None:
+        self._api_client.close()
+        self._download_client.close()
 
     def check_connection(self) -> ConnectionResult:
         payload = self._request(
@@ -261,7 +343,13 @@ class KlingClient:
         root = Path(allowed_root)
         snapshot = _capture_directory_snapshot(root, target.parent)
         _reject_existing_download_target(target)
-        _validate_public_download_url(url, self._host_resolver)
+        approved_ip = _validate_public_download_url(url, self._host_resolver)
+        original_url = httpx.URL(url)
+        original_host = original_url.host
+        connect_url = original_url.copy_with(host=approved_ip)
+        host_header = f"[{original_host}]" if ":" in original_host else original_host
+        if original_url.port is not None and original_url.port != 443:
+            host_header = f"{host_header}:{original_url.port}"
 
         file_descriptor: int | None = None
         temporary_path: Path | None = None
@@ -279,41 +367,42 @@ class KlingClient:
             output = os.fdopen(file_descriptor, "wb")
             file_descriptor = None
             with output:
-                request = self._http.build_request(
-                    "GET", url, headers={"Accept": "video/*"}, timeout=_TIMEOUT
+                request = self._download_client.build_request(
+                    "GET", connect_url, headers={"Accept": "video/*"}, timeout=_TIMEOUT
                 )
-                for sensitive_header in ("authorization", "proxy-authorization", "cookie"):
-                    request.headers.pop(sensitive_header, None)
-                with closing(
-                    self._http.send(
-                        request,
-                        stream=True,
-                        auth=None,
-                        follow_redirects=False,
-                    )
-                ) as response:
-                    try:
-                        response.raise_for_status()
-                    except httpx.HTTPStatusError:
-                        raise KlingError(
-                            f"可灵视频下载失败（HTTP {response.status_code}）"
-                        ) from None
-                    content_type = response.headers.get("content-type", "").lower()
-                    if "json" in content_type or "text/html" in content_type:
-                        raise KlingError("可灵下载地址返回了错误响应")
-                    declared_size = _content_length(response.headers.get("content-length"))
-                    if declared_size is not None and declared_size > self._max_download_bytes:
-                        raise KlingError("可灵视频超过本地下载体积上限")
-                    received = 0
-                    for chunk in response.iter_bytes():
-                        if not chunk:
-                            continue
-                        received += len(chunk)
-                        if received > self._max_download_bytes:
+                request.headers["Host"] = host_header
+                request.extensions["sni_hostname"] = original_host
+                with _redact_transport_logs({url}):
+                    with closing(
+                        self._download_client.send(
+                            request,
+                            stream=True,
+                            auth=None,
+                            follow_redirects=False,
+                        )
+                    ) as response:
+                        try:
+                            response.raise_for_status()
+                        except httpx.HTTPStatusError:
+                            raise KlingError(
+                                f"可灵视频下载失败（HTTP {response.status_code}）"
+                            ) from None
+                        content_type = response.headers.get("content-type", "").lower()
+                        if "json" in content_type or "text/html" in content_type:
+                            raise KlingError("可灵下载地址返回了错误响应")
+                        declared_size = _content_length(response.headers.get("content-length"))
+                        if declared_size is not None and declared_size > self._max_download_bytes:
                             raise KlingError("可灵视频超过本地下载体积上限")
-                        output.write(chunk)
-                    if received == 0:
-                        raise KlingError("可灵下载内容为空，未保存文件")
+                        received = 0
+                        for chunk in response.iter_bytes():
+                            if not chunk:
+                                continue
+                            received += len(chunk)
+                            if received > self._max_download_bytes:
+                                raise KlingError("可灵视频超过本地下载体积上限")
+                            output.write(chunk)
+                        if received == 0:
+                            raise KlingError("可灵下载内容为空，未保存文件")
                 output.flush()
                 os.fsync(output.fileno())
 
@@ -368,23 +457,24 @@ class KlingClient:
         sensitive_values = _token_sensitive_values(token)
         sensitive_values.update(_image_values(json_body))
         try:
-            response = self._http.request(
-                method,
-                f"{BASE_URL}{path}",
-                headers=headers,
-                params=params,
-                json=json_body,
-                timeout=_TIMEOUT,
-                follow_redirects=False,
-            )
-            try:
-                response.raise_for_status()
-            except httpx.HTTPStatusError:
-                status_code = response.status_code
-                if method == "POST" and (status_code >= 500 or status_code == 408):
-                    raise NetworkUnknownOutcome() from None
-                raise KlingError(f"可灵请求失败（HTTP {status_code}）") from None
-            response_payload = response.json()
+            with _redact_transport_logs(sensitive_values):
+                response = self._api_client.request(
+                    method,
+                    f"{BASE_URL}{path}",
+                    headers=headers,
+                    params=params,
+                    json=json_body,
+                    timeout=_TIMEOUT,
+                    follow_redirects=False,
+                )
+                try:
+                    response.raise_for_status()
+                except httpx.HTTPStatusError:
+                    status_code = response.status_code
+                    if method == "POST" and (status_code >= 500 or status_code == 408):
+                        raise NetworkUnknownOutcome() from None
+                    raise KlingError(f"可灵请求失败（HTTP {status_code}）") from None
+                response_payload = response.json()
         except NetworkUnknownOutcome:
             raise
         except KlingError:
@@ -693,7 +783,7 @@ def _token_sensitive_values(token: str) -> set[str]:
 
 def _validate_public_download_url(
     value: str, host_resolver: Callable[[str], Iterable[str]]
-) -> None:
+) -> str:
     if not _valid_https_url(value):
         raise KlingError("可灵下载地址无效")
     parsed = urlsplit(value)
@@ -726,6 +816,10 @@ def _validate_public_download_url(
             raise KlingError("可灵下载地址解析结果无效") from None
         if not parsed_address.is_global:
             raise KlingError("可灵下载地址不能指向本机、内网或保留地址")
+    try:
+        return ipaddress.ip_address(str(resolved[0])).compressed
+    except (TypeError, ValueError, IndexError):
+        raise KlingError("可灵下载地址解析结果无效") from None
 
 
 def _system_host_resolver(host: str) -> tuple[str, ...]:

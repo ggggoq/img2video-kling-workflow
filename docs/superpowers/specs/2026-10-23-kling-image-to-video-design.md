@@ -109,7 +109,7 @@ Codex 技能负责把自然语言映射到固定本地命令，不允许自由�
 
 1. 只选择该款号唯一、最新且状态为 `等待用户确认` 的任务；提示词和素材哈希必须与阶段 A 记录一致。
 2. 记录用户确认时间，状态改为 `已确认待提交`。
-3. 从 Windows 凭据管理器读取 Access Key / Secret Key，并生成短期 JWT。任何输出只允许显示 `PRESENT` 或 `ABSENT`。
+3. 从 Windows 凭据管理器读取 Access Key / Secret Key，并生成短期 JWT。任何输出只允许显示实际凭据项的 `PRESENT` 或 `ABSENT`；内部事务标记不输出。
 4. 以款号、图片 SHA-256 和元素参数生成元素指纹。如果历史中已有同指纹且仍可查询的 `element_id`，复用它；否则创建多图服装元素并先保存 `external_task_id`，再轮询元素任务。
 5. 构造图生视频请求：`model_name=kling-v3`、`mode=pro`、默认 `duration=10`、`sound=off`、多分镜总时长不超过 10 秒、首帧为 9:16 衍生图，并引用该款号多图元素。
 6. 在任何 POST 前先原子保存唯一 `external_task_id` 和请求摘要。创建响应一旦返回，立即原子保存可灵 `task_id`。
@@ -137,7 +137,7 @@ Codex 技能负责把自然语言映射到固定本地命令，不允许自由�
 - `prompt_builder`：把 Codex 给出的结构化镜头分析转换为可灵多分镜请求，并校验时长和字符限制。
 - `credential_store`：仅通过 Windows Credential Manager/keyring 设置和读取凭据；不接受命令行明文密钥。
 - `kling_auth`：生成短期 JWT，不记录 JWT。
-- `kling_client`：封装元素创建/查询、视频创建/查询和下载；基础域名固定为用户指定的北京域名，测试时支持注入假客户端。
+- `kling_client`：封装元素创建/查询、视频创建/查询和下载；基础域名固定为用户指定的北京域名，仅提供底层 API/下载 transport 测试注入点，不接受带默认认证、cookie、hooks、代理或 mounts 的已配置客户端。
 - `task_store`：原子写入任务状态；根据 `external_task_id` 和 `task_id` 恢复中断任务。
 - `video_validator`：验证 MP4 可解码、时长不超过 10 秒、画幅约为 9:16，并计算 SHA-256。
 - `Codex skill`：提供自然语言入口、确认闸门和面向用户的中文错误，不直接实现 API 细节。
@@ -146,10 +146,11 @@ Codex 技能负责把自然语言映射到固定本地命令，不允许自由�
 
 ## 9. 安全与外部影响
 
-- 凭据服务名固定为 `可灵图生视频`，用户名项为 `access-key` 与 `secret-key`。
+- 实际凭据仍且仅为固定 service `可灵图生视频` 下的 `access-key` 与 `secret-key`。另有固定内部事务标记 `credential-state`，不含密钥、不可读出到 CLI，仅用于避免设置中断后误用部分写入的凭据对。
 - 设置凭据使用本地交互式隐藏输入；聊天、命令行参数、Shell 历史、JSON、Markdown、日志和 Git 中都不得出现密钥。
 - 测试只使用假密钥和假响应。
-- “检查凭据”只返回 `PRESENT` / `ABSENT`。
+- “检查凭据”状态 JSON 仍且仅包含 `access-key` 与 `secret-key` 两项，值为 `PRESENT` / `ABSENT`；内部 `credential-state` 标记及其值不得进入 CLI 输出、日志、JSON、聊天或 Git。
+- 设置凭据时先写入并回读确认内部事务标记，再写入两项实际凭据；两项均回读一致后才删除标记。标记存在时，状态只报告两项 `ABSENT`，读取拒绝该凭据对。
 - 只读账户/能力查询可以验证连接，但不得创建元素或视频。
 - 创建元素和视频可能产生费用，只有当前用户明确发送“开始生成 + 款号”后才允许。
 - 从本机调用北京 API 会向可灵服务器暴露正常网络请求所需的公网 IP；用户已在设计确认时知悉。

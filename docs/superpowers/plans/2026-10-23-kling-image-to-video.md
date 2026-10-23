@@ -14,7 +14,7 @@
 
 - Project root is `F:\桌面 历史资料\个人资料总\gggpt\项目\02图生视频-可灵`.
 - API base URL is exactly `https://api-beijing.klingai.com`; do not silently switch regions or authentication schemes.
-- Credentials are Windows Credential Manager entries `可灵图生视频 / access-key` and `可灵图生视频 / secret-key`; values never enter arguments, logs, JSON, Markdown, Git, or chat.
+- The only credential values are Windows Credential Manager entries `可灵图生视频 / access-key` and `可灵图生视频 / secret-key`; values never enter arguments, logs, JSON, Markdown, Git, or chat. A fixed internal `credential-state` metadata entry contains no key material, is not exposed by CLI/status JSON, and locks reads/status to ABSENT during interrupted pair updates.
 - Access Key / Secret Key authentication uses HS256 JWT with `iss=AK`, `exp=now+1800`, and `nbf=now-5`.
 - A SKU must have exactly one filename containing `正面`, 2–4 total images, and no image may be silently omitted.
 - Source reference images and videos are read-only; every conversion writes a derived copy under the current run directory.
@@ -451,7 +451,7 @@ git commit -m "feat: analyze reference videos and validate storyboards"
 
 **Interfaces:**
 - Produces: `CredentialStore.status() -> dict[str, str]`, `CredentialStore.read() -> tuple[str, str]`, `encode_token(ak, sk, now) -> str`, `KlingClient.check_connection()`, `KlingClient.create_element(prepared, sku, external_task_id) -> RemoteTask`, `KlingClient.query_element(task_id=None, external_task_id=None) -> RemoteElement`, `KlingClient.create_video(payload) -> RemoteTask`, `KlingClient.query_video(task_id=None, external_task_id=None) -> RemoteVideo`, `KlingClient.query_video_by_external_id(external_task_id) -> RemoteVideo`, `KlingClient.download(url, destination, *, allowed_root) -> Path`.
-- Consumes: payload dictionaries produced by Task 3; injected `httpx.Client`-compatible transport and injectable host resolver for offline download-address policy tests; configurable positive `max_download_bytes`.
+- Consumes: payload dictionaries produced by Task 3; low-level `api_transport` and `download_transport` injection points for offline tests plus injectable host resolver; configurable positive `max_download_bytes`. The module owns separate clients with no default auth, cookies, hooks, proxies, mounts, or environment-derived proxy configuration.
 
 - [ ] **Step 1: Write failing security and request-schema tests**
 
@@ -491,6 +491,7 @@ Use keyring only through the fixed service and usernames:
 SERVICE = "可灵图生视频"
 ACCESS_USER = "access-key"
 SECRET_USER = "secret-key"
+STATE_USER = "credential-state"  # fixed internal transaction marker; never exposed in CLI/status JSON
 ```
 
 Every API and download request explicitly disables redirects. Downloads require an explicit `allowed_root`, reject non-public URL destinations, send no client Authorization/auth/cookies, and enforce the configured byte limit before publishing a nonempty file.
@@ -526,7 +527,7 @@ def _request(self, method: str, path: str, **kwargs: object) -> dict[str, object
 
 Never include `kwargs`, request headers, response download URLs, or exception request bodies in the error string.
 
-`CredentialStore.read()` raises `CredentialError("可灵凭据未完整配置，请先运行“设置可灵凭据”")` if either entry is absent. `set_interactive()` uses `getpass.getpass()` and never echoes values.
+`CredentialStore.read()` raises `CredentialError("可灵凭据未完整配置，请先运行“设置可灵凭据”")` if either actual entry is absent. `set_interactive()` uses `getpass.getpass()` and never echoes values. Before either actual value changes, it writes and reads back the fixed `credential-state` marker; while marked, read refuses and the only public status fields remain `access-key`/`secret-key` as `ABSENT`. It deletes the marker only after both new values have been read back and matched. The marker is internal safety metadata—not a third credential—and must never appear in logs, chat, or status JSON.
 
 `KlingClient` must set `Authorization: Bearer <fresh JWT>` immediately before each request but must redact authorization, Base64 image fields, JWT, and download query strings from all exceptions. Exact routes:
 
@@ -889,7 +890,7 @@ Create `C:\Users\user063\.codex\skills\kling-image-to-video` if absent, then cop
 
 - [ ] **Step 4: Open a visible terminal for one-time hidden credential entry**
 
-Run `04系统配置\设置可灵凭据.ps1` in the user-visible Codex terminal. The user enters AK and SK directly into the hidden prompts; the agent must not read terminal input or ask the user to paste credentials into chat.
+Run `04系统配置\设置可灵凭据.ps1` in the user-visible Codex terminal. The user enters AK and SK directly into the hidden prompts; the agent must not read terminal input or ask the user to paste credentials into chat. Setup also writes a fixed, key-free internal transaction marker named `credential-state` under the same Windows Credential Manager service before changing either value; it is removed only after both entries are verified. This is safety metadata, not a third credential, and never appears in CLI output or status JSON. If setup is interrupted, both public statuses remain `ABSENT` until setup succeeds again.
 
 - [ ] **Step 5: Verify credential presence and perform a read-only API check**
 

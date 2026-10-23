@@ -38,6 +38,70 @@ def test_create_run_rejects_sku_path_traversal(tmp_path):
         store.create_run("../outside")
 
 
+@pytest.mark.parametrize("sku", ["KF123456.", "KF123456 "])
+def test_create_run_rejects_windows_space_or_period_aliases_before_mkdir(tmp_path, sku):
+    store = TaskStore(ProjectPaths(tmp_path))
+
+    try:
+        with pytest.raises(ValueError, match="Windows 单级目录名"):
+            store.create_run(sku)
+    finally:
+        assert not store.paths.results.exists()
+
+
+@pytest.mark.parametrize(
+    "sku",
+    [
+        "CON",
+        "con.txt",
+        "PRN",
+        "AUX",
+        "NUL.tar.gz",
+        "COM1",
+        "COM9",
+        "COM¹",
+        "LPT1",
+        "LPT9",
+        "LPT³",
+        "CONIN$",
+        "CONOUT$",
+    ],
+)
+def test_create_run_rejects_windows_reserved_device_names(tmp_path, sku):
+    store = TaskStore(ProjectPaths(tmp_path))
+
+    with pytest.raises(ValueError, match="Windows 单级目录名"):
+        store.create_run(sku)
+
+    assert not store.paths.results.exists()
+
+
+@pytest.mark.parametrize(
+    "sku",
+    [
+        "sku<bad",
+        "sku>bad",
+        "sku:bad",
+        'sku"bad',
+        "sku/bad",
+        "sku\\bad",
+        "sku|bad",
+        "sku?bad",
+        "sku*bad",
+        "sku\u0000bad",
+        "sku\u0001bad",
+        "sku\u001fbad",
+    ],
+)
+def test_create_run_rejects_windows_invalid_filename_characters(tmp_path, sku):
+    store = TaskStore(ProjectPaths(tmp_path))
+
+    with pytest.raises(ValueError, match="Windows 单级目录名"):
+        store.create_run(sku)
+
+    assert not store.paths.results.exists()
+
+
 def test_update_is_atomic_and_preserves_existing_fields(tmp_path):
     store = TaskStore(ProjectPaths(tmp_path))
     run = store.create_run(

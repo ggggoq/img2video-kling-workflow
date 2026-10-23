@@ -7,6 +7,43 @@ from kling_workflow.models import ProjectPaths, RunRecord, TaskStatus
 
 
 _RECORD_NAME = "任务记录.json"
+_WINDOWS_INVALID_FILENAME_CHARACTERS = frozenset('<>:"/\\|?*')
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    (
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "CONIN$",
+        "CONOUT$",
+        *(f"COM{digit}" for digit in range(1, 10)),
+        *(f"LPT{digit}" for digit in range(1, 10)),
+        "COM¹",
+        "COM²",
+        "COM³",
+        "LPT¹",
+        "LPT²",
+        "LPT³",
+    )
+)
+
+
+def _validate_sku_segment(sku: str) -> None:
+    if not isinstance(sku, str) or not sku:
+        raise ValueError("款号必须是有效的 Windows 单级目录名")
+
+    reserved_stem = sku.split(".", maxsplit=1)[0].rstrip(" .").upper()
+    if (
+        sku in {".", ".."}
+        or sku.endswith((" ", "."))
+        or any(
+            character in _WINDOWS_INVALID_FILENAME_CHARACTERS
+            or ord(character) < 32
+            for character in sku
+        )
+        or reserved_stem in _WINDOWS_RESERVED_DEVICE_NAMES
+    ):
+        raise ValueError("款号必须是有效的 Windows 单级目录名")
 
 
 def _atomic_json(path: Path, payload: dict[str, object]) -> None:
@@ -23,8 +60,7 @@ class TaskStore:
         self.paths = paths
 
     def create_run(self, sku: str, *, now: datetime | None = None) -> RunRecord:
-        if not sku or Path(sku).name != sku or sku in {".", ".."}:
-            raise ValueError("款号必须是安全的单级目录名")
+        _validate_sku_segment(sku)
 
         timestamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%d-%H%M%S")
         sku_dir = self.paths.results / sku

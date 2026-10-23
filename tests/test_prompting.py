@@ -2,6 +2,8 @@ import base64
 import hashlib
 import io
 import re
+import struct
+import zlib
 
 import pytest
 from PIL import Image
@@ -31,6 +33,42 @@ def png_frame_bytes(size=(1080, 1920)):
     buffer = io.BytesIO()
     Image.new("RGB", size, color=(20, 30, 40)).save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+def bad_idat_png_bytes():
+    def chunk(kind, data):
+        checksum = zlib.crc32(kind + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", checksum)
+
+    header = struct.pack(">IIBBBBB", 1080, 1920, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", b"not a zlib pixel stream")
+        + chunk(b"IEND", b"")
+    )
+
+
+def truncated_jpeg_bytes():
+    buffer = io.BytesIO()
+    Image.new("RGB", (1080, 1920), color=(20, 30, 40)).save(
+        buffer, format="JPEG", quality=95
+    )
+    encoded = buffer.getvalue()
+    return encoded[: len(encoded) // 4]
+
+
+def make_prepared_frame(tmp_path, filename, frame_bytes):
+    first_frame = tmp_path / filename
+    first_frame.write_bytes(frame_bytes)
+    frontal = PreparedImage(
+        source=tmp_path / "01正面.jpg",
+        api_path=tmp_path / "01正面.jpg",
+        role="frontal",
+        source_sha256="a" * 64,
+        derived_sha256="b" * 64,
+    )
+    return PreparedAssets("KF1", frontal, (), first_frame)
 
 
 def test_validate_shots_requires_contiguous_ordered_numbering():
@@ -144,6 +182,191 @@ def test_render_prompt_markdown_refuses_manifest_with_failed_reference_video(tmp
     with pytest.raises(PromptError, match=re.escape(str(failed_path))):
         render_prompt_markdown(
             [valid_shot(1, 10)], duration=10, analysis=manifest.to_dict()
+        )
+
+
+def test_render_prompt_markdown_refuses_failed_video_row_when_aggregate_fields_are_absent():
+    analysis = {
+        "videos": [
+            {
+                "path": "denied.mp4",
+                "status": "failed",
+                "error": "拒绝读取视频",
+            }
+        ]
+    }
+
+    with pytest.raises(PromptError) as raised:
+        render_prompt_markdown([valid_shot(1, 10)], duration=10, analysis=analysis)
+
+    assert "denied.mp4" in str(raised.value)
+    assert "拒绝读取视频" in str(raised.value)
+
+
+def test_render_prompt_markdown_refuses_failed_video_row_hidden_by_ready_aggregate():
+    analysis = {
+        "schema_version": 1,
+        "status": "ready",
+        "semantic_analysis": {"instruction": "", "fields": [], "per_video_template": {}},
+        "videos": [
+            {
+                "path": "corrupt.mp4",
+                "status": "failed",
+                "error": "解码失败",
+                "semantic_review": {},
+            }
+        ],
+        "failures": [],
+    }
+
+    with pytest.raises(PromptError) as raised:
+        render_prompt_markdown([valid_shot(1, 10)], duration=10, analysis=analysis)
+
+    assert "corrupt.mp4" in str(raised.value)
+    assert "解码失败" in str(raised.value)
+
+
+@pytest.mark.parametrize("row_status", ["partial", "unknown"])
+def test_render_prompt_markdown_rejects_partial_or_unknown_per_video_status(row_status):
+    analysis = {
+        "schema_version": 1,
+        "status": "ready",
+        "semantic_analysis": {"instruction": "", "fields": [], "per_video_template": {}},
+        "videos": [
+            {
+                "path": "uncertain.mov",
+                "status": row_status,
+                "error": "状态无法确认",
+                "semantic_review": {},
+            }
+        ],
+        "failures": [],
+    }
+
+    with pytest.raises(PromptError) as raised:
+        render_prompt_markdown([valid_shot(1, 10)], duration=10, analysis=analysis)
+
+    assert "uncertain.mov" in str(raised.value)
+    assert row_status in str(raised.value)
+
+
+def test_render_prompt_markdown_rejects_aggregate_status_inconsistent_with_video_rows():
+    analysis = {
+        "schema_version": 1,
+        "status": "partial",
+        "semantic_analysis": {"instruction": "", "fields": [], "per_video_template": {}},
+        "videos": [
+            {
+                "path": "complete.mp4",
+                "status": "success",
+                "error": None,
+                "semantic_review": {},
+            }
+        ],
+        "failures": [],
+    }
+
+    with pytest.raises(PromptError, match="complete.mp4"):
+        render_prompt_markdown([valid_shot(1, 10)], duration=10, analysis=analysis)
+
+
+def test_render_prompt_markdown_rejects_success_row_missing_canonical_metadata(tmp_path):
+    analysis = AnalysisManifest(
+        videos=[
+            VideoMetadata(
+                path=tmp_path / "incomplete.mp4",
+                status="success",
+                sha256="a" * 64,
+                backend_name="fixture",
+                frame_count=1,
+                fps=1.0,
+                width=1080,
+                height=1920,
+                duration_seconds=1.0,
+                sample_timestamps=[0.0],
+                contact_sheet=tmp_path / "contact.png",
+            )
+        ]
+    ).to_dict()
+    del analysis["videos"][0]["frame_count"]
+
+    with pytest.raises(PromptError, match="incomplete.mp4"):
+        render_prompt_markdown([valid_shot(1, 10)], duration=10, analysis=analysis)
+
+
+def test_render_prompt_markdown_rejects_incomplete_semantic_contract(tmp_path):
+    analysis = AnalysisManifest(
+        videos=[
+            VideoMetadata(
+                path=tmp_path / "complete.mp4",
+                status="success",
+                sha256="a" * 64,
+                backend_name="fixture",
+                frame_count=1,
+                fps=1.0,
+                width=1080,
+                height=1920,
+                duration_seconds=1.0,
+                sample_timestamps=[0.0],
+                contact_sheet=tmp_path / "contact.png",
+            )
+        ]
+    ).to_dict()
+    del analysis["semantic_analysis"]["fields"]
+
+    with pytest.raises(PromptError, match="complete.mp4"):
+        render_prompt_markdown([valid_shot(1, 10)], duration=10, analysis=analysis)
+
+
+def test_render_prompt_markdown_reports_out_of_range_metadata_as_prompt_error(tmp_path):
+    analysis = AnalysisManifest(
+        videos=[
+            VideoMetadata(
+                path=tmp_path / "oversized.mp4",
+                status="success",
+                sha256="a" * 64,
+                backend_name="fixture",
+                frame_count=1,
+                fps=10**1000,
+                width=1080,
+                height=1920,
+                duration_seconds=1.0,
+                sample_timestamps=[0.0],
+                contact_sheet=tmp_path / "contact.png",
+            )
+        ]
+    ).to_dict()
+
+    with pytest.raises(PromptError, match="oversized.mp4"):
+        render_prompt_markdown([valid_shot(1, 10)], duration=10, analysis=analysis)
+
+
+@pytest.mark.parametrize(
+    ("filename", "frame_bytes"),
+    [
+        ("bad-idat.png", bad_idat_png_bytes()),
+        ("truncated.jpg", truncated_jpeg_bytes()),
+    ],
+)
+def test_build_video_payload_rejects_frames_that_open_but_cannot_fully_decode(
+    tmp_path, filename, frame_bytes
+):
+    prepared = make_prepared_frame(tmp_path, filename, frame_bytes)
+
+    with pytest.raises(PromptError, match="首帧文件无法读取或已损坏"):
+        build_video_payload(
+            prepared, [valid_shot(1, 10)], element_id=163, external_task_id="run-1"
+        )
+
+
+def test_build_video_payload_rejects_unsupported_prepared_frame_format(tmp_path):
+    buffer = io.BytesIO()
+    Image.new("RGB", (1080, 1920), color=(20, 30, 40)).save(buffer, format="GIF")
+    prepared = make_prepared_frame(tmp_path, "frame.gif", buffer.getvalue())
+
+    with pytest.raises(PromptError, match="首帧格式仅支持 PNG 或 JPEG"):
+        build_video_payload(
+            prepared, [valid_shot(1, 10)], element_id=163, external_task_id="run-1"
         )
 
 

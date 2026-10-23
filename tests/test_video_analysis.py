@@ -61,6 +61,41 @@ def solid_frame(color, size=(32, 48)):
     return np.full((height, width, 3), color, dtype=np.uint8)
 
 
+def guard_remote_path_filesystem_access(monkeypatch):
+    active = {"value": True}
+    accessed = []
+
+    def is_remote_path(path):
+        normalized = str(path).replace("\\", "/")
+        return normalized.startswith("//") or "://" in normalized
+
+    for method_name in ("lstat", "resolve", "exists", "mkdir", "stat", "open"):
+        original = getattr(Path, method_name)
+
+        def guarded(path, *args, _original=original, _name=method_name, **kwargs):
+            if active["value"] and is_remote_path(path):
+                accessed.append((_name, str(path)))
+                raise AssertionError(f"unexpected filesystem access to {path}")
+            return _original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, method_name, guarded)
+
+    original_cwd = Path.cwd
+
+    def guarded_cwd(*_args, **_kwargs):
+        if active["value"]:
+            accessed.append(("cwd", ""))
+            raise AssertionError("unexpected current-directory filesystem access")
+        return original_cwd()
+
+    monkeypatch.setattr(Path, "cwd", guarded_cwd)
+
+    def deactivate():
+        active["value"] = False
+
+    return accessed, deactivate
+
+
 def test_extract_manifest_keeps_source_hash_metadata_and_timestamped_frames(tmp_path):
     video, original_bytes = make_video(tmp_path / "inputs" / "reference.mp4")
     decoder = FakeDecoder([solid_frame((20, 40, 60)) for _ in range(4)], fps=1.0)
@@ -115,6 +150,149 @@ def test_extract_manifest_samples_histogram_scene_boundaries_and_records_analysi
         "应避免的动作",
     ]
     assert "仅根据联系表可见证据" in payload["semantic_analysis"]["instruction"]
+
+
+def test_streaming_sampling_retains_only_bounded_thumbnails_for_many_cuts(
+    tmp_path, monkeypatch
+):
+    video, _ = make_video(tmp_path / "inputs" / "many-cuts.mp4")
+
+    class StreamingDecoder:
+        def __init__(self):
+            self.position = 0
+            self.frame = np.zeros((288, 384, 3), dtype=np.uint8)
+
+        def isOpened(self):
+            return True
+
+        def getBackendName(self):
+            return "streaming-test"
+
+        def get(self, property_id):
+            return {
+                cv2.CAP_PROP_FRAME_COUNT: 121,
+                cv2.CAP_PROP_FPS: 1.0,
+                cv2.CAP_PROP_FRAME_WIDTH: 384,
+                cv2.CAP_PROP_FRAME_HEIGHT: 288,
+            }.get(property_id, 0.0)
+
+        def read(self):
+            if self.position >= 121:
+                return False, None
+            self.frame.fill(0 if self.position % 2 == 0 else 255)
+            self.position += 1
+            return True, self.frame
+
+        def release(self):
+            return None
+
+    retained_batches = []
+    make_sheet = video_analysis._make_contact_sheet
+
+    def capture_retained_samples(samples):
+        retained_batches.append(list(samples))
+        return make_sheet(samples)
+
+    monkeypatch.setattr(video_analysis, "_make_contact_sheet", capture_retained_samples)
+    manifest = extract_analysis_manifest(
+        [video], tmp_path / "run", lambda _: StreamingDecoder()
+    )
+
+    item = manifest.videos[0]
+    retained = retained_batches[0]
+    assert item.status == "success"
+    assert len(retained) <= 60
+    assert len(item.sample_timestamps) <= 60
+    assert len(item.scene_boundaries) <= 15
+    assert item.sample_timestamps == sorted(item.sample_timestamps)
+    assert all(isinstance(frame, Image.Image) for _, frame in retained)
+    assert all(frame.width <= 320 and frame.height <= 240 for _, frame in retained)
+    assert sum(len(frame.tobytes()) for _, frame in retained) <= 60 * 320 * 240 * 3
+
+
+def test_streaming_scene_dedup_preserves_separated_boundaries_after_burst(tmp_path):
+    video, _ = make_video(tmp_path / "inputs" / "scene-burst.mp4")
+
+    class BurstThenSeparatedCutsDecoder:
+        def __init__(self):
+            self.position = 0
+            self.frame = np.full((48, 64, 3), 128, dtype=np.uint8)
+
+        def isOpened(self):
+            return True
+
+        def getBackendName(self):
+            return "burst-test"
+
+        def get(self, property_id):
+            return {
+                cv2.CAP_PROP_FRAME_COUNT: 1440,
+                cv2.CAP_PROP_FPS: 120.0,
+                cv2.CAP_PROP_FRAME_WIDTH: 64,
+                cv2.CAP_PROP_FRAME_HEIGHT: 48,
+            }.get(property_id, 0.0)
+
+        def read(self):
+            if self.position >= 1440:
+                return False, None
+            frame_index = self.position
+            burst = frame_index in range(1, 24) and frame_index % 2 == 1
+            isolated_cut = frame_index in {600, 720, 840, 960, 1080, 1200, 1320}
+            self.frame.fill(0 if burst or isolated_cut else 128)
+            self.position += 1
+            return True, self.frame
+
+        def release(self):
+            return None
+
+    manifest = extract_analysis_manifest(
+        [video], tmp_path / "run", lambda _: BurstThenSeparatedCutsDecoder()
+    )
+
+    item = manifest.videos[0]
+    assert item.status == "success"
+    assert len(item.scene_boundaries) <= 15
+    assert any(timestamp >= 5.0 for timestamp in item.scene_boundaries)
+
+
+def test_pathological_frame_count_is_rejected_before_decoder_reads_or_unbounded_ranges(
+    tmp_path, monkeypatch
+):
+    video, _ = make_video(tmp_path / "inputs" / "pathological.mp4")
+
+    class PathologicalDecoder(FakeDecoder):
+        def __init__(self):
+            super().__init__([solid_frame((10, 20, 30))])
+            self.read_calls = 0
+
+        def get(self, property_id):
+            if property_id == cv2.CAP_PROP_FRAME_COUNT:
+                return 1_000_000_000_000
+            return super().get(property_id)
+
+        def read(self):
+            self.read_calls += 1
+            return super().read()
+
+    decoder = PathologicalDecoder()
+
+    def bounded_range(stop, *args):
+        if stop > 10_000:
+            raise AssertionError("metadata-driven range would be unbounded")
+        return range(stop, *args)
+
+    monkeypatch.setattr(video_analysis, "range", bounded_range, raising=False)
+    manifest = extract_analysis_manifest(
+        [video], tmp_path / "run", lambda _: decoder
+    )
+
+    item = manifest.videos[0]
+    assert item.status == "failed"
+    assert "超过离线分析安全上限" in item.error
+    assert str(video) in item.error
+    assert decoder.read_calls == 0
+    assert decoder.released
+    assert not (tmp_path / "run").exists()
 
 
 def test_extract_manifest_returns_explicit_failure_for_unreadable_or_invalid_video(tmp_path):
@@ -184,6 +362,51 @@ def test_extract_manifest_rejects_network_paths_without_opening_them(tmp_path, r
     assert not (tmp_path / "run").exists()
 
 
+@pytest.mark.parametrize(
+    "remote_dir",
+    [r"\\offline-example\share\run", "https://offline.example/run"],
+)
+def test_extract_manifest_rejects_remote_run_dir_before_any_filesystem_access(
+    tmp_path, monkeypatch, remote_dir
+):
+    video, _ = make_video(tmp_path / "inputs" / "reference.mp4")
+    accessed, deactivate = guard_remote_path_filesystem_access(monkeypatch)
+    try:
+        with pytest.raises(VideoAnalysisError, match="输出目录必须是本地路径"):
+            extract_analysis_manifest(
+                [video], Path(remote_dir), lambda _: pytest.fail("decoder must not run")
+            )
+    finally:
+        deactivate()
+    assert accessed == []
+
+
+def test_direct_contact_sheet_publisher_rejects_remote_run_dir_before_filesystem_access(
+    monkeypatch,
+):
+    accessed, deactivate = guard_remote_path_filesystem_access(monkeypatch)
+    try:
+        with pytest.raises(VideoAnalysisError, match="输出目录必须是本地路径"):
+            video_analysis._publish_contact_sheets(Path("smb://offline.example/run"), [])
+    finally:
+        deactivate()
+    assert accessed == []
+
+
+def test_output_directory_validator_rejects_remote_path_before_filesystem_access(
+    monkeypatch,
+):
+    accessed, deactivate = guard_remote_path_filesystem_access(monkeypatch)
+    try:
+        with pytest.raises(VideoAnalysisError, match="输出目录必须是本地路径"):
+            video_analysis._validate_output_directory(
+                Path(r"\\offline-example\share\run"), []
+            )
+    finally:
+        deactivate()
+    assert accessed == []
+
+
 def test_extract_manifest_reports_decoder_failure_and_does_not_leave_partial_outputs(tmp_path):
     video, original_bytes = make_video(tmp_path / "inputs" / "bad.mp4")
     decoder = FakeDecoder([solid_frame((10, 20, 30))], opened=False)
@@ -223,9 +446,10 @@ def test_extract_manifest_reports_invalid_metadata_with_source_hash_and_exact_pa
 def test_extract_manifest_keeps_success_and_failure_rows_in_one_complete_manifest(tmp_path):
     good, _ = make_video(tmp_path / "inputs" / "good.mp4")
     bad, _ = make_video(tmp_path / "inputs" / "bad.mp4")
+    bad.write_bytes(b"bad video fixture")
 
-    def factory(path):
-        if path == bad:
+    def factory(snapshot_path):
+        if snapshot_path.read_bytes() == b"bad video fixture":
             return FakeDecoder([solid_frame((10, 20, 30))], opened=False)
         return FakeDecoder([solid_frame((40, 50, 60))] * 2)
 
@@ -236,6 +460,149 @@ def test_extract_manifest_keeps_success_and_failure_rows_in_one_complete_manifes
     assert len(manifest.contact_sheets) == 1
     assert manifest.videos[1].error and str(bad) in manifest.videos[1].error
     assert len(manifest.to_dict()["videos"]) == 2
+
+
+def test_decoder_reads_hashed_private_snapshot_and_snapshot_is_removed_after_aba_change(
+    tmp_path,
+):
+    video, original_bytes = make_video(tmp_path / "inputs" / "aba.mp4")
+    replacement_bytes = b"different content during decoder open"
+    observed = []
+    snapshot_paths = []
+
+    def factory(snapshot_path):
+        snapshot_paths.append(snapshot_path)
+        video.write_bytes(replacement_bytes)
+        observed.append(snapshot_path.read_bytes())
+        video.write_bytes(original_bytes)
+        return FakeDecoder([solid_frame((10, 20, 30))] * 2)
+
+    manifest = extract_analysis_manifest([video], tmp_path / "run", factory)
+
+    item = manifest.videos[0]
+    assert item.status == "success"
+    assert item.path == video
+    assert item.sha256 == hashlib.sha256(original_bytes).hexdigest()
+    assert observed == [original_bytes]
+    assert snapshot_paths[0] != video
+    assert _is_within_path(snapshot_paths[0], tmp_path / "run")
+    assert not snapshot_paths[0].exists()
+    assert not snapshot_paths[0].parent.exists()
+    assert video.read_bytes() == original_bytes
+
+
+def test_snapshot_collision_never_overwrites_or_deletes_preexisting_staging_content(
+    tmp_path, monkeypatch
+):
+    video, original_bytes = make_video(tmp_path / "inputs" / "collision.mp4")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    original_open = video_analysis.os.open
+    collision = {"path": None}
+
+    def create_collision_before_exclusive_open(path, flags, mode=0o777, **kwargs):
+        target = Path(path)
+        if target.name == "snapshot.mp4" and collision["path"] is None:
+            target.write_bytes(b"pre-existing staging content")
+            collision["path"] = target
+        return original_open(path, flags, mode, **kwargs)
+
+    monkeypatch.setattr(video_analysis.os, "open", create_collision_before_exclusive_open)
+    manifest = extract_analysis_manifest(
+        [video], run_dir, lambda _: pytest.fail("snapshot collision must stop before decoding")
+    )
+
+    assert manifest.videos[0].status == "failed"
+    assert collision["path"] is not None
+    assert collision["path"].read_bytes() == b"pre-existing staging content"
+    assert video.read_bytes() == original_bytes
+
+
+def test_snapshot_stream_open_failure_closes_descriptor_and_removes_staging(
+    tmp_path, monkeypatch
+):
+    video, original_bytes = make_video(tmp_path / "inputs" / "fdopen-failure.mp4")
+    run_dir = tmp_path / "run"
+    original_fdopen = video_analysis.os.fdopen
+    opened_descriptors = []
+
+    def fail_stream_open(descriptor, mode):
+        opened_descriptors.append(descriptor)
+        raise OSError("injected fdopen failure")
+
+    monkeypatch.setattr(video_analysis.os, "fdopen", fail_stream_open)
+
+    try:
+        manifest = extract_analysis_manifest(
+            [video], run_dir, lambda _: pytest.fail("snapshot write must fail first")
+        )
+
+        assert manifest.videos[0].status == "failed"
+        assert "安全快照" in manifest.videos[0].error
+        assert not run_dir.exists()
+        assert video.read_bytes() == original_bytes
+        assert len(opened_descriptors) == 1
+        with pytest.raises(OSError):
+            video_analysis.os.fstat(opened_descriptors[0])
+    finally:
+        monkeypatch.setattr(video_analysis.os, "fdopen", original_fdopen)
+        for descriptor in opened_descriptors:
+            try:
+                video_analysis.os.close(descriptor)
+            except OSError:
+                pass
+
+
+def test_snapshot_unexpected_write_error_becomes_video_failure_and_cleans_staging(
+    tmp_path, monkeypatch
+):
+    video, original_bytes = make_video(tmp_path / "inputs" / "unexpected-write.mp4")
+    run_dir = tmp_path / "run"
+
+    def fail_sync(_descriptor):
+        raise RuntimeError("unexpected fixture write failure")
+
+    monkeypatch.setattr(video_analysis.os, "fsync", fail_sync)
+    manifest = extract_analysis_manifest(
+        [video], run_dir, lambda _: pytest.fail("snapshot must fail before decoding")
+    )
+
+    assert manifest.videos[0].status == "failed"
+    assert str(video) in manifest.videos[0].error
+    assert "安全快照" in manifest.videos[0].error
+    assert not run_dir.exists()
+    assert video.read_bytes() == original_bytes
+
+
+def _is_within_path(path: Path, parent: Path) -> bool:
+    return path.resolve().is_relative_to(parent.resolve())
+
+
+def test_source_permission_error_becomes_failed_row_without_losing_other_videos(
+    tmp_path, monkeypatch
+):
+    good, _ = make_video(tmp_path / "inputs" / "good.mp4")
+    denied, denied_bytes = make_video(tmp_path / "inputs" / "denied.mp4")
+    original_stat = Path.stat
+
+    def denied_stat(path, *args, **kwargs):
+        if path == denied:
+            raise PermissionError("access denied by fixture")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", denied_stat)
+    manifest = extract_analysis_manifest(
+        [good, denied],
+        tmp_path / "run",
+        lambda _: FakeDecoder([solid_frame((30, 40, 50))] * 2),
+    )
+
+    assert [video.status for video in manifest.videos] == ["success", "failed"]
+    assert str(denied) in manifest.videos[1].error
+    assert "无法检查" in manifest.videos[1].error
+    assert manifest.videos[1].sha256 is None
+    assert denied.read_bytes() == denied_bytes
+    assert len(manifest.contact_sheets) == 1
 
 
 def test_extract_manifest_reuses_identical_contact_sheet_without_replacing_it(tmp_path):

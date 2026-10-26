@@ -2,6 +2,9 @@ from pathlib import Path
 import json
 import re
 
+from kling_workflow.cli import _load_prompt_inputs
+from kling_workflow.prompting import GARMENT_PROTECTION_SUFFIX, validate_shots
+
 
 PROJECT_ROOT = r"F:\桌面 历史资料\个人资料总\gggpt\项目\02图生视频-可灵"
 SKILL_PATH = Path(".agents/skills/kling-image-to-video/SKILL.md")
@@ -54,6 +57,43 @@ def test_skill_binds_paid_creation_to_current_approval_and_resume_only():
     assert "不要显示或记录 Access Key、Secret Key、JWT" in text
     assert "Authorization" in text
     assert "不得读取凭据" in text
+
+
+def test_skill_shots_json_example_is_a_top_level_array(tmp_path):
+    text = SKILL_PATH.read_text(encoding="utf-8")
+
+    assert "新建 `分镜.json`" in text
+    assert "顶层必须直接是数组" in text
+    assert "不能包装在含 `shots` 或 `镜头列表` 的对象中" in text
+    fenced_json = re.findall(r"```json[ \t]*\r?\n(.*?)\r?\n[ \t]*```", text, re.DOTALL)
+    parsed_examples = [json.loads(example) for example in fenced_json]
+    shot_examples = [example for example in parsed_examples if isinstance(example, list)]
+
+    assert shot_examples, "The skill needs a complete JSON shot plan whose top level is an array."
+    shots = shot_examples[0]
+    assert 1 <= len(shots) <= 6
+    for expected_index, shot in enumerate(shots, start=1):
+        assert isinstance(shot, dict)
+        assert set(shot) == {"index", "duration", "prompt"}
+        assert type(shot["index"]) is int and shot["index"] == expected_index
+        assert type(shot["duration"]) is int and shot["duration"] >= 1
+        assert isinstance(shot["prompt"], str) and 0 < len(shot["prompt"]) <= 512
+        assert "<<<element_1>>>" in shot["prompt"]
+        assert shot["prompt"].endswith(GARMENT_PROTECTION_SUFFIX)
+    assert sum(shot["duration"] for shot in shots) <= 10
+
+    root = tmp_path / "project"
+    run_dir = root / "03生成结果" / "KF1" / "20261026-000000"
+    run_dir.mkdir(parents=True)
+    analysis_path = run_dir / "动作分析.json"
+    shots_path = run_dir / "分镜.json"
+    analysis_path.write_text('{"动作顺序":"正面自然站立"}', encoding="utf-8")
+    shots_path.write_text(json.dumps(shots, ensure_ascii=False), encoding="utf-8")
+
+    analysis, accepted_shots = _load_prompt_inputs(root, run_dir, analysis_path, shots_path)
+    validate_shots(accepted_shots, duration=sum(shot.duration for shot in accepted_shots))
+    assert analysis == {"动作顺序": "正面自然站立"}
+    assert [(shot.index, shot.duration) for shot in accepted_shots] == [(1, 5)]
 
 
 def test_beginner_guide_has_copy_ready_examples_and_operating_boundaries():

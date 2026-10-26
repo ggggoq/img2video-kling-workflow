@@ -1,0 +1,558 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+
+class FakeRecord:
+    def __init__(self, run_dir: Path, status: str = "等待用户确认") -> None:
+        self.sku = "KF1"
+        self.run_dir = run_dir
+        self.status = status
+        self.prompt_sha256 = "a" * 64
+        self.element_task_id = None
+        self.video_task_id = None
+
+
+class FakeStore:
+    def __init__(self, status=None):
+        self.status_value = status or {"access-key": "PRESENT", "secret-key": "ABSENT"}
+        self.status_calls = 0
+        self.set_calls = 0
+        self.read_calls = 0
+
+    def status(self):
+        self.status_calls += 1
+        return dict(self.status_value)
+
+    def set_interactive(self):
+        self.set_calls += 1
+
+    def read(self):
+        self.read_calls += 1
+        return "fake-ak", "fake-sk"
+
+
+class FakeClient:
+    def __init__(self):
+        self.connection_calls = 0
+        self.post_calls = 0
+        self.resume_queries = 0
+        self.closed = False
+
+    def check_connection(self):
+        self.connection_calls += 1
+        return {"connected": True, "method": "GET"}
+
+    def create_element(self, *_args, **_kwargs):
+        self.post_calls += 1
+
+    def create_video(self, *_args, **_kwargs):
+        self.post_calls += 1
+
+    def close(self):
+        self.closed = True
+
+
+class FakeWorkflow:
+    def __init__(self, run_dir: Path):
+        self.run_dir = run_dir
+        self.calls: list[tuple[str, tuple, dict]] = []
+        self.record = FakeRecord(run_dir)
+
+    def prepare(self, sku):
+        self.calls.append(("prepare", (sku,), {}))
+        return self.run_dir
+
+    def save_prompt(self, run_dir, analysis, shots):
+        self.calls.append(("save_prompt", (run_dir, analysis, shots), {}))
+        return self.record
+
+    def generate(self, sku, prompt_sha, paid_confirmation):
+        self.calls.append(("generate", (sku, prompt_sha, paid_confirmation), {}))
+        return self.record
+
+    def resume(self, sku):
+        self.calls.append(("resume", (sku,), {}))
+        return self.record
+
+
+@pytest.fixture
+def cli_env(tmp_path, monkeypatch):
+    import kling_workflow.cli as cli
+
+    root = tmp_path / "project with spaces"
+    run_dir = root / "03生成结果" / "KF1" / "20261023-093000"
+    run_dir.mkdir(parents=True)
+    store = FakeStore()
+    client = FakeClient()
+    workflow = FakeWorkflow(run_dir)
+    built = {"stores": 0, "clients": 0, "workflows": 0, "offline_workflows": 0}
+
+    def make_store():
+        built["stores"] += 1
+        return store
+
+    def make_client(_store):
+        built["clients"] += 1
+        return client
+
+    def make_workflow(_root, _store=None, _client=None, *, online=False):
+        built["workflows"] += 1
+        if not online:
+            built["offline_workflows"] += 1
+        return workflow
+
+    monkeypatch.setattr(cli, "_project_root", lambda: root)
+    monkeypatch.setattr(cli, "_make_credential_store", make_store)
+    monkeypatch.setattr(cli, "_make_client", make_client)
+    monkeypatch.setattr(cli, "_make_workflow", make_workflow)
+    return cli, root, run_dir, store, client, workflow, built
+
+
+def invoke(cli_env, args):
+    cli, *_ = cli_env
+    return cli.main(args)
+
+
+def test_cli_success_writes_one_compact_utf8_json_line(cli_env, capsys):
+    result = invoke(cli_env, ["prepare", "--sku", "KF1"])
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert captured.err == ""
+    assert captured.out.count("\n") == 1
+    assert captured.out.endswith("\n")
+    assert "\"run_dir\":" in captured.out
+    assert captured.out.startswith('{"ok":true,"run_dir":')
+    assert json.loads(captured.out) == {
+        "ok": True,
+        "run_dir": str(cli_env[2]),
+    }
+
+
+def test_unknown_command_has_one_safe_chinese_error_without_traceback(cli_env, capsys):
+    result = invoke(cli_env, ["run", "--secret-key", "DO_NOT_ECHO"])
+    captured = capsys.readouterr()
+
+    assert result == 2
+    assert captured.out == ""
+    assert captured.err.count("\n") == 1
+    assert "Traceback" not in captured.err
+    assert "DO_NOT_ECHO" not in captured.err
+    assert "C:\\" not in captured.err
+    assert re.search(r"[\u4e00-\u9fff]", captured.err)
+
+
+def test_paid_confirmation_gate_runs_before_store_client_or_workflow(cli_env, capsys):
+    result = invoke(cli_env, ["generate", "--sku", "KF1", "--prompt-sha", "a" * 64])
+    captured = capsys.readouterr()
+
+    assert result == 2
+    assert "--confirm-paid-request" in captured.err
+    assert cli_env[6] == {"stores": 0, "clients": 0, "workflows": 0, "offline_workflows": 0}
+
+
+@pytest.mark.parametrize("bad_sha", ["a" * 63, "g" * 64, "A" * 65, "a" * 63 + "!"])
+def test_generate_rejects_non_64_hex_prompt_sha_before_dependencies(cli_env, capsys, bad_sha):
+    result = invoke(
+        cli_env,
+        ["generate", "--sku", "KF1", "--prompt-sha", bad_sha, "--confirm-paid-request"],
+    )
+    captured = capsys.readouterr()
+
+    assert result == 2
+    assert captured.out == ""
+    assert captured.err.count("\n") == 1
+    assert cli_env[6] == {"stores": 0, "clients": 0, "workflows": 0, "offline_workflows": 0}
+
+
+def test_generate_requires_paid_confirmation_and_calls_workflow_only_after_gate(cli_env, capsys):
+    result = invoke(
+        cli_env,
+        ["generate", "--sku", "KF1", "--prompt-sha", "a" * 64, "--confirm-paid-request"],
+    )
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert captured.err == ""
+    assert json.loads(captured.out) == {
+        "ok": True,
+        "run_dir": str(cli_env[2]),
+        "status": "等待用户确认",
+    }
+    assert cli_env[5].calls == [("generate", ("KF1", "a" * 64, True), {})]
+    assert cli_env[6]["stores"] == 1
+    assert cli_env[6]["clients"] == 1
+    assert cli_env[6]["workflows"] == 1
+
+
+def test_credential_status_has_exactly_two_redacted_values(cli_env, capsys):
+    cli, root, run_dir, store, client, workflow, _built = cli_env
+    store.status_value = {"access-key": "PRESENT", "secret-key": "ABSENT"}
+
+    result = cli.main(["credential-status"])
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert captured.out == '{"access-key":"PRESENT","secret-key":"ABSENT"}\n'
+    assert "fake-ak" not in captured.out + captured.err
+    assert "fake-sk" not in captured.out + captured.err
+    assert store.status_calls == 1
+    assert client.connection_calls == 0
+
+
+def test_credential_set_uses_only_interactive_hidden_input_and_no_client(cli_env, capsys):
+    result = invoke(cli_env, ["credential-set"])
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert captured.out == '{"ok":true,"message":"凭据设置完成"}\n'
+    assert captured.err == ""
+    assert cli_env[3].set_calls == 1
+    assert cli_env[4].connection_calls == 0
+
+
+def test_credential_set_rejects_plaintext_arguments_before_constructing_store(cli_env, capsys):
+    cli_env[3].set_calls = 0
+    cli_env[6]["stores"] = 0
+
+    result = invoke(cli_env, ["credential-set", "fake-ak", "fake-sk"])
+    captured = capsys.readouterr()
+
+    assert result == 2
+    assert "fake-ak" not in captured.err
+    assert "fake-sk" not in captured.err
+    assert cli_env[3].set_calls == 0
+    assert cli_env[6]["stores"] == 0
+
+
+def test_check_connection_calls_only_read_only_connection_method(cli_env, capsys):
+    result = invoke(cli_env, ["check-connection"])
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert json.loads(captured.out) == {"connected": True, "method": "GET", "ok": True}
+    assert cli_env[4].connection_calls == 1
+    assert cli_env[4].post_calls == 0
+    assert cli_env[3].read_calls == 0
+
+
+def test_resume_dispatches_to_read_only_workflow_entry(cli_env, capsys):
+    result = invoke(cli_env, ["resume", "--sku", "KF1"])
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert json.loads(captured.out) == {
+        "ok": True,
+        "run_dir": str(cli_env[2]),
+        "status": "等待用户确认",
+    }
+    assert cli_env[5].calls == [("resume", ("KF1",), {})]
+    assert cli_env[4].post_calls == 0
+
+
+def test_save_prompt_reads_only_bounded_json_files_inside_run(cli_env, capsys):
+    _cli, _root, run_dir, _store, _client, workflow, _built = cli_env
+    analysis_path = run_dir / "analysis.json"
+    shots_path = run_dir / "shots.json"
+    analysis_path.write_text('{"动作顺序":"正面展示后转向侧面"}', encoding="utf-8")
+    shots_path.write_text(
+        '[{"index":1,"duration":2,"prompt":"模特正面展示"}]', encoding="utf-8"
+    )
+
+    result = invoke(
+        cli_env,
+        ["save-prompt", "--run", str(run_dir), "--analysis", str(analysis_path), "--shots", str(shots_path)],
+    )
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert captured.err == ""
+    assert workflow.calls[0][0] == "save_prompt"
+    assert workflow.calls[0][1][1] == {"动作顺序": "正面展示后转向侧面"}
+    shot = workflow.calls[0][1][2][0]
+    assert (shot.index, shot.duration, shot.prompt) == (1, 2, "模特正面展示")
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        ("{}", '[{"index":1,"duration":2,"prompt":"ok","extra":1}]'),
+        ('{"动作":"ok","动作":"dup"}', '[{"index":1,"duration":2,"prompt":"ok"}]'),
+        ('{"动作":"ok"}', '[{"index":true,"duration":2,"prompt":"ok"}]'),
+        ('{"动作":"ok"}', '[{"index":1,"duration":0,"prompt":"ok"}]'),
+        ('{"动作":"ok"}', '[]'),
+    ],
+    ids=["unknown-shot-field", "duplicate-json-key", "boolean-index", "zero-duration", "empty-shots"],
+)
+def test_save_prompt_rejects_malformed_json_shapes_without_workflow_call(cli_env, capsys, contents):
+    _cli, _root, run_dir, _store, _client, workflow, _built = cli_env
+    analysis_path = run_dir / "analysis.json"
+    shots_path = run_dir / "shots.json"
+    analysis_path.write_text(contents[0], encoding="utf-8")
+    shots_path.write_text(contents[1], encoding="utf-8")
+
+    result = invoke(
+        cli_env,
+        ["save-prompt", "--run", str(run_dir), "--analysis", str(analysis_path), "--shots", str(shots_path)],
+    )
+    captured = capsys.readouterr()
+
+    assert result == 2
+    assert captured.out == ""
+    assert captured.err.count("\n") == 1
+    assert workflow.calls == []
+
+
+def test_save_prompt_rejects_file_outside_run_and_size_limit(cli_env, tmp_path, capsys):
+    _cli, _root, run_dir, _store, _client, workflow, _built = cli_env
+    analysis_path = run_dir.parent / "outside.json"
+    shots_path = run_dir / "shots.json"
+    analysis_path.write_text('{"动作":"ok"}', encoding="utf-8")
+    shots_path.write_text('[{"index":1,"duration":2,"prompt":"ok"}]', encoding="utf-8")
+
+    result = invoke(
+        cli_env,
+        ["save-prompt", "--run", str(run_dir), "--analysis", str(analysis_path), "--shots", str(shots_path)],
+    )
+    assert result == 2
+    assert workflow.calls == []
+
+    analysis_path = run_dir / "analysis.json"
+    analysis_path.write_bytes(b" " * (1024 * 1024 + 1))
+    result = invoke(
+        cli_env,
+        ["save-prompt", "--run", str(run_dir), "--analysis", str(analysis_path), "--shots", str(shots_path)],
+    )
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "Traceback" not in captured.err
+    assert workflow.calls == []
+
+
+def test_init_creates_only_fixed_directories_without_replacing_existing(cli_env, capsys):
+    cli, root, _run_dir, _store, _client, _workflow, _built = cli_env
+    existing = root / "01效果参考视频"
+    existing.mkdir()
+    sentinel = existing / "keep.txt"
+    sentinel.write_text("preserve", encoding="utf-8")
+
+    result = cli.main(["init"])
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert captured.err == ""
+    assert sentinel.read_text(encoding="utf-8") == "preserve"
+    assert sorted(path.name for path in root.iterdir() if path.is_dir()) == [
+        "01效果参考视频", "02款号参考图", "03生成结果", "04系统配置"
+    ]
+
+
+def test_init_refuses_existing_reparse_directory(cli_env, capsys):
+    cli, root, _run_dir, _store, _client, _workflow, _built = cli_env
+    source = root / "real"
+    source.mkdir()
+    link = root / "01效果参考视频"
+    try:
+        link.symlink_to(source, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory symbolic links unavailable: {type(exc).__name__}")
+
+    result = cli.main(["init"])
+    captured = capsys.readouterr()
+
+    assert result == 2
+    assert link.is_symlink()
+    assert captured.out == ""
+
+
+def test_init_refuses_reparse_directory_without_creating_a_link(cli_env, monkeypatch, capsys):
+    cli, root, _run_dir, _store, _client, _workflow, _built = cli_env
+    marked = root / "01效果参考视频"
+    marked.mkdir()
+    original = cli._is_reparse
+    target_identity = (marked.stat().st_dev, marked.stat().st_ino)
+
+    def marked_reparse(metadata):
+        if (metadata.st_dev, metadata.st_ino) == target_identity:
+            return True
+        return original(metadata)
+
+    monkeypatch.setattr(cli, "_is_reparse", marked_reparse)
+    result = cli.main(["init"])
+    captured = capsys.readouterr()
+
+    assert result == 2
+    assert captured.out == ""
+    assert marked.is_dir()
+
+
+def test_production_client_uses_fixed_beijing_base_and_fresh_jwt_per_request(monkeypatch):
+    import kling_workflow.cli as cli
+
+    reads = []
+
+    class Store:
+        def read(self):
+            reads.append(len(reads) + 1)
+            return f"ak-{len(reads)}", f"sk-{len(reads)}"
+
+    class BuiltClient:
+        def __init__(self, base_url, *, token_provider):
+            self.base_url = base_url
+            self.token_provider = token_provider
+
+    issued = []
+
+    def fake_encode(access_key, secret_key):
+        token = f"token-{access_key}-{secret_key}-{len(issued) + 1}"
+        issued.append(token)
+        return token
+
+    monkeypatch.setattr(cli, "KlingClient", BuiltClient)
+    monkeypatch.setattr(cli, "encode_token", fake_encode)
+    client = cli._make_client(Store())
+
+    assert client.base_url == "https://api-beijing.klingai.com"
+    assert client.token_provider() == "token-ak-1-sk-1-1"
+    assert client.token_provider() == "token-ak-2-sk-2-2"
+    assert reads == [1, 2]
+
+
+def test_production_workflow_injects_real_validator_without_duplicate_report(monkeypatch, tmp_path):
+    import kling_workflow.cli as cli
+
+    built = {}
+    validation_calls = []
+    expected = object()
+
+    class BuiltWorkflow:
+        def __init__(self, _paths, **kwargs):
+            built.update(kwargs)
+
+    def fake_validate(path, *, write_report=True):
+        validation_calls.append((path, write_report))
+        return expected
+
+    monkeypatch.setattr(cli, "Workflow", BuiltWorkflow)
+    monkeypatch.setattr(cli, "validate_video", fake_validate)
+
+    workflow = cli._make_workflow(tmp_path, object(), object(), online=True)
+    candidate = tmp_path / "candidate.mp4"
+
+    assert callable(built["validator"])
+    assert built["validator"](candidate) is expected
+    assert validation_calls == [(candidate, False)]
+
+
+def test_cli_errors_never_echo_sensitive_payloads_or_backend_text(cli_env, monkeypatch, capsys):
+    cli, *_ = cli_env
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("C:\\private\\x.mp4 AK_PRIVATE JWT_PRIVATE " + "B" * 100)
+
+    monkeypatch.setattr(cli, "_make_credential_store", fail)
+    result = cli.main(["credential-status"])
+    captured = capsys.readouterr()
+
+    assert result == 2
+    assert captured.out == ""
+    assert captured.err.count("\n") == 1
+    assert "C:\\private" not in captured.err
+    assert "AK_PRIVATE" not in captured.err
+    assert "JWT_PRIVATE" not in captured.err
+    assert "B" * 80 not in captured.err
+
+
+def test_powershell_entrypoints_keep_fixed_commands_and_offline_installer_contract():
+    root = Path(__file__).resolve().parents[1]
+    config = root / "04系统配置"
+    installer = (config / "安装环境.ps1").read_text(encoding="utf-8")
+    runner = (config / "运行可灵工作流.ps1").read_text(encoding="utf-8")
+    credentials = (config / "设置可灵凭据.ps1").read_text(encoding="utf-8")
+
+    assert "--no-index" in installer
+    assert "--find-links" in installer
+    assert r"F:\桌面 历史资料\个人资料总\gggpt\软件\kling-workflow-install\wheelhouse" in installer
+    assert "requirements.lock.txt" in installer
+    assert "离线依赖目录不存在，未联网安装" in installer
+    assert "setuptools==84.2.1" in installer
+    assert "wheel==0.48.0" in installer
+    assert "--no-deps" in installer
+    assert "--no-build-isolation" in installer
+    assert "$ProjectRoot" in installer
+    for text in (installer, runner, credentials):
+        assert "Invoke-Expression" not in text
+        assert "AK" not in text
+        assert "SK" not in text
+        assert "JWT" not in text
+        assert "Authorization" not in text
+        assert "Base64" not in text
+    for command in ("初始化", "分析款号", "检查凭据", "设置凭据", "检查连接", "开始生成", "继续查询"):
+        assert f"'{command}'" in runner
+    for cli_command in ("init", "prepare", "credential-status", "credential-set", "check-connection", "generate", "resume"):
+        assert f"'{cli_command}'" in runner
+    assert "save-prompt" not in runner
+    assert "PYTHONPATH" not in runner
+    assert "PYTHONPATH" not in credentials
+    assert "getpass" in credentials or "credential-set" in credentials
+    assert "Read-Host" not in credentials
+
+
+def test_fresh_venv_can_install_local_project_offline(tmp_path_factory):
+    root = Path(__file__).resolve().parents[1]
+    wheelhouse = Path(r"F:\桌面 历史资料\个人资料总\gggpt\软件\kling-workflow-install\wheelhouse")
+    if not wheelhouse.is_dir():
+        pytest.skip("固定离线 wheelhouse 不可用")
+
+    scratch = tmp_path_factory.getbasetemp() / "t6"
+    scratch.mkdir()
+    clean_root = scratch / "p"
+    clean_root.mkdir()
+    shutil.copy2(root / "pyproject.toml", clean_root / "pyproject.toml")
+    shutil.copytree(root / "src" / "kling_workflow", clean_root / "src" / "kling_workflow")
+
+    venv = scratch / "v"
+    clean_env = dict(os.environ)
+    clean_env.pop("PYTHONPATH", None)
+    temp_area = scratch / "t"
+    temp_area.mkdir()
+    for variable in ("TMP", "TEMP", "TMPDIR"):
+        clean_env[variable] = str(temp_area)
+    subprocess.run(
+        [sys.executable, "-m", "venv", str(venv)],
+        check=True,
+        capture_output=True,
+        env=clean_env,
+    )
+    python = venv / "Scripts" / "python.exe" if sys.platform == "win32" else venv / "bin" / "python"
+
+    commands = [
+        [
+            str(python), "-m", "pip", "install", "--no-index", "--find-links", str(wheelhouse),
+            "--no-deps", "setuptools==84.2.1", "wheel==0.48.0",
+        ],
+        [
+            str(python), "-m", "pip", "install", "--no-index", "--find-links", str(wheelhouse),
+            "--requirement", str(root / "requirements.lock.txt"),
+        ],
+        [
+            str(python), "-m", "pip", "install", "--no-index", "--no-deps",
+            "--no-build-isolation", str(clean_root),
+        ],
+        [
+            str(python), "-c", "import kling_workflow.cli; print('local CLI import OK')",
+        ],
+    ]
+    for command in commands:
+        result = subprocess.run(command, check=False, capture_output=True, text=True, env=clean_env)
+        assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout.strip() == "local CLI import OK"

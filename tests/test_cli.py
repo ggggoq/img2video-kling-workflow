@@ -825,6 +825,87 @@ raise SystemExit(
     assert completed.stderr == ""
 
 
+@pytest.mark.parametrize(
+    ("method_error", "finalizer_error", "exit_code", "cyclic"),
+    [
+        (method_error, finalizer_error, exit_code, cyclic)
+        for method_error in ("runtime-error", "system-exit")
+        for finalizer_error, exit_code in (
+            ("runtime-error", ""),
+            ("system-exit", "text"),
+            ("system-exit", "0"),
+            ("system-exit", "37"),
+        )
+        for cyclic in (False, True)
+    ],
+)
+def test_method_exception_cannot_outlive_guard_before_client_finalizer(
+    method_error, finalizer_error, exit_code, cyclic
+):
+    root = Path(__file__).resolve().parents[1]
+    probe = r'''
+import sys
+import kling_workflow.cli as cli
+
+method_error, finalizer_error, exit_code, cyclic = sys.argv[1:]
+cyclic = cyclic == "True"
+poison = "POISON_TEXT C:\\private\\x.mp4 AK_PRIVATE JWT_PRIVATE https://host.invalid/x?signature=SIGNED_PRIVATE"
+
+class Store:
+    def read(self):
+        return "fake-ak", "fake-sk"
+
+class Client:
+    def __init__(self):
+        if cyclic:
+            self.cycle = self
+    def check_connection(self):
+        if method_error == "runtime-error":
+            raise RuntimeError(poison)
+        raise SystemExit(poison)
+    def close(self):
+        pass
+    def __del__(self):
+        if finalizer_error == "runtime-error":
+            raise RuntimeError(poison)
+        if exit_code == "0":
+            raise SystemExit(0)
+        if exit_code == "37":
+            raise SystemExit(37)
+        raise SystemExit(poison)
+
+cli._make_credential_store = lambda: Store()
+cli._make_client = lambda _store: Client()
+raise SystemExit(cli.main(["check-connection"]))
+'''
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env["KLING_WORKFLOW_PROJECT_ROOT"] = str(root)
+    env["PYTHONIOENCODING"] = "utf-8"
+    completed = subprocess.run(
+        [
+            sys.executable, "-c", probe, method_error, finalizer_error,
+            exit_code, str(cyclic),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="strict",
+        cwd=root,
+        env=env,
+    )
+
+    assert completed.returncode == 2
+    assert completed.stdout == ""
+    assert completed.stderr == "命令依赖异常退出，操作未完成\n"
+    for sensitive in (
+        "POISON_TEXT", "C:\\private", "AK_PRIVATE", "JWT_PRIVATE",
+        "SIGNED_PRIVATE", "host.invalid", "Traceback", "Exception ignored",
+    ):
+        assert sensitive not in completed.stdout + completed.stderr
+
+
 def test_importing_cli_does_not_replace_unraisable_hook():
     root = Path(__file__).resolve().parents[1]
     probe = r'''

@@ -32,6 +32,46 @@ _OUTPUT_DIRS = ("01效果参考视频", "02款号参考图", "03生成结果", "
 _REPARSE_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _PROJECT_ROOT_ENV = "KLING_WORKFLOW_PROJECT_ROOT"
 _PROJECT_NAME = "kling-image-to-video-workflow"
+_DEPENDENCY_ERROR = "命令依赖异常退出，操作未完成"
+_GENERIC_ERROR = "命令执行失败，请检查本地任务状态和输入文件"
+_CANCELLED_ERROR = "操作已取消"
+_USAGE_ERROR = "命令参数无效，请按固定命令格式重新输入"
+_PAID_CONFIRMATION_ERROR = "开始生成必须提供 --confirm-paid-request"
+_CLI_USAGE_MESSAGES = frozenset({_USAGE_ERROR, _PAID_CONFIRMATION_ERROR})
+_CLI_FAILURE_MESSAGES = frozenset(
+    {
+        "配置的项目目录无效或包含链接/重解析点",
+        "无法定位有效的可灵工作流项目目录",
+        _DEPENDENCY_ERROR,
+        _GENERIC_ERROR,
+        "无法安全读取可灵凭据状态",
+        "可灵连接检查返回的数据结构无效",
+        _PAID_CONFIRMATION_ERROR,
+        "提示词 SHA 必须是 64 位十六进制字符串",
+        "不支持的固定命令",
+        "本地任务返回的数据结构无效",
+        "项目目录不存在或包含链接/重解析点",
+        "固定项目目录必须是普通目录",
+        "固定项目目录创建时发生冲突",
+        "无法创建固定项目目录",
+        "固定项目目录创建后校验失败",
+        "提示词 JSON 必须是当前任务目录内的普通本地文件",
+        "动作分析 JSON 必须是非空对象",
+        "分镜 JSON 必须包含 1 到 6 个镜头",
+        "分镜 JSON 字段必须为 index、duration、prompt",
+        "分镜 JSON 的编号、时长或提示词无效",
+        "提示词 JSON 必须是普通文件",
+        "提示词 JSON 超过本地读取上限",
+        "提示词 JSON 在读取前发生变化",
+        "无法安全读取提示词 JSON",
+        "提示词 JSON 在读取过程中发生变化",
+        "提示词 JSON 格式无效",
+        "动作分析 JSON 包含无效数字",
+        "动作分析 JSON 结构无效",
+        "命令返回的数据结构无法安全序列化",
+        "命令结果无法安全序列化",
+    }
+)
 
 
 class _CliUsageError(Exception):
@@ -180,29 +220,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    try:
-        args = _build_parser().parse_args(argv)
-        output_line = _dispatch_with_unraisable_guard(args)
+    exit_code, output_line, error_line = _execute_with_unraisable_guard(argv)
+    if output_line is not None:
         _write_line(sys.stdout, output_line)
-        return 0
-    except _CliUsageError as exc:
-        _write_error(str(exc))
-        return 2
-    except _CliFailure as exc:
-        _write_error(str(exc))
-        return 2
-    except SystemExit:
-        _write_error("命令依赖异常退出，操作未完成")
-        return 2
-    except KeyboardInterrupt:
-        _write_error("操作已取消")
-        return 2
-    except Exception:
-        _write_error("命令执行失败，请检查本地任务状态和输入文件")
-        return 2
+    if error_line is not None:
+        _write_error(error_line)
+    return exit_code
 
 
-def _dispatch_with_unraisable_guard(args: argparse.Namespace) -> str:
+def _execute_with_unraisable_guard(
+    argv: list[str] | None,
+) -> tuple[int, str | None, str | None]:
     previous_hook = sys.unraisablehook
     cli_thread_id = threading.get_ident()
     observed = [False]
@@ -213,24 +241,61 @@ def _dispatch_with_unraisable_guard(args: argparse.Namespace) -> str:
             return
         previous_hook(details)
 
+    outcome: tuple[int, str | None, str | None] = (2, None, _GENERIC_ERROR)
+    parser: argparse.ArgumentParser | None = None
+    args: argparse.Namespace | None = None
+    result: object | None = None
     output_line: str | None = None
     try:
         sys.unraisablehook = scoped_unraisable_hook
         try:
-            result = _dispatch(args)
-            gc.collect()
-            if not observed[0]:
+            try:
+                parser = _build_parser()
+                args = parser.parse_args(argv)
+                result = _dispatch(args)
                 output_line = _json_line(result)
+                outcome = (0, output_line, None)
+            except _CliUsageError as error:
+                message = _safe_cli_message(error, _CLI_USAGE_MESSAGES, _USAGE_ERROR)
+                outcome = (2, None, message)
+            except _CliFailure as error:
+                message = _safe_cli_message(error, _CLI_FAILURE_MESSAGES, _GENERIC_ERROR)
+                outcome = (2, None, message)
+            except SystemExit:
+                outcome = (2, None, _DEPENDENCY_ERROR)
+            except KeyboardInterrupt:
+                outcome = (2, None, _CANCELLED_ERROR)
+            except BaseException:
+                outcome = (2, None, _GENERIC_ERROR)
         finally:
-            gc.collect()
+            parser = None
+            args = None
+            result = None
+            output_line = None
+            argv = None
+            try:
+                gc.collect()
+            except BaseException:
+                outcome = (2, None, _GENERIC_ERROR)
     finally:
         sys.unraisablehook = previous_hook
 
     if observed[0]:
-        raise _CliFailure("命令依赖异常退出，操作未完成")
-    if output_line is None:
-        raise _CliFailure("命令执行失败，请检查本地任务状态和输入文件")
-    return output_line
+        return (2, None, _DEPENDENCY_ERROR)
+    return outcome
+
+
+def _safe_cli_message(
+    error: BaseException,
+    allowed_messages: frozenset[str],
+    fallback: str,
+) -> str:
+    arguments = error.args
+    if type(arguments) is tuple and len(arguments) == 1 and type(arguments[0]) is str:
+        message = arguments[0]
+        if message in allowed_messages:
+            return message
+    return fallback
 
 
 def _dispatch(args: argparse.Namespace) -> dict[str, object]:

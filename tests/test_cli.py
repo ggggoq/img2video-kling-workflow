@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 import kling_workflow.cli as _cli_module
+from kling_workflow.client import ConnectionResult, KlingError
 
 
 _ORIGINAL_PROJECT_ROOT = _cli_module._project_root
@@ -53,7 +54,11 @@ class FakeClient:
 
     def check_connection(self):
         self.connection_calls += 1
-        return {"connected": True, "method": "GET"}
+        return ConnectionResult(
+            request_id="POISON_REQUEST_ID",
+            message="POISON_SERVER_MESSAGE https://signed.example",
+            element_count=1,
+        )
 
     def create_element(self, *_args, **_kwargs):
         self.post_calls += 1
@@ -243,10 +248,97 @@ def test_check_connection_calls_only_read_only_connection_method(cli_env, capsys
     captured = capsys.readouterr()
 
     assert result == 0
-    assert json.loads(captured.out) == {"connected": True, "method": "GET", "ok": True}
+    assert json.loads(captured.out) == {
+        "connected": True,
+        "element_count": 1,
+        "ok": True,
+    }
+    assert "POISON_REQUEST_ID" not in captured.out + captured.err
+    assert "POISON_SERVER_MESSAGE" not in captured.out + captured.err
+    assert "signed.example" not in captured.out + captured.err
     assert cli_env[4].connection_calls == 1
     assert cli_env[4].post_calls == 0
     assert cli_env[3].read_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        ("credential", "无法读取可灵凭据，请重新设置凭据"),
+        ("auth", "可灵鉴权失败，请检查凭据和接口权限"),
+        ("endpoint", "可灵北京接口不支持当前连接检查路径"),
+        ("network", "无法连接可灵北京 API，请检查网络后重试"),
+        ("invalid_response", "可灵连接检查返回的数据结构无效"),
+        ("api_rejected", "可灵接口拒绝了连接检查请求"),
+        ("http", "可灵连接检查收到异常 HTTP 响应"),
+    ],
+)
+def test_check_connection_reports_static_safe_failure_category(
+    cli_env, capsys, kind, expected
+):
+    client = cli_env[4]
+
+    def fail():
+        client.connection_calls += 1
+        raise KlingError("POISON_SECRET https://signed.example", kind=kind)
+
+    client.check_connection = fail
+
+    result = invoke(cli_env, ["check-connection"])
+    captured = capsys.readouterr()
+
+    assert result == 2
+    assert captured.out == ""
+    assert captured.err == expected + "\n"
+    assert "POISON_SECRET" not in captured.err
+    assert "signed.example" not in captured.err
+    assert client.connection_calls == 1
+    assert client.post_calls == 0
+    assert client.closed is True
+
+
+def test_check_connection_unknown_client_failure_stays_generic(cli_env, capsys):
+    client = cli_env[4]
+
+    def fail():
+        raise KlingError("POISON_SECRET", kind="unexpected")
+
+    client.check_connection = fail
+
+    result = invoke(cli_env, ["check-connection"])
+    captured = capsys.readouterr()
+
+    assert result == 2
+    assert captured.out == ""
+    assert captured.err == "命令执行失败，请检查本地任务状态和输入文件\n"
+    assert "POISON_SECRET" not in captured.err
+    assert client.post_calls == 0
+    assert client.closed is True
+
+
+def test_check_connection_preserves_classified_failure_when_close_also_fails(
+    cli_env, capsys
+):
+    client = cli_env[4]
+
+    def fail_check():
+        raise KlingError("POISON_PRIMARY", kind="network")
+
+    def fail_close():
+        raise RuntimeError("POISON_CLOSE")
+
+    client.check_connection = fail_check
+    client.close = fail_close
+
+    result = invoke(cli_env, ["check-connection"])
+    captured = capsys.readouterr()
+
+    assert result == 2
+    assert captured.out == ""
+    assert captured.err == "无法连接可灵北京 API，请检查网络后重试\n"
+    assert "POISON_PRIMARY" not in captured.err
+    assert "POISON_CLOSE" not in captured.err
+    assert client.post_calls == 0
 
 
 def test_resume_dispatches_to_read_only_workflow_entry(cli_env, capsys):

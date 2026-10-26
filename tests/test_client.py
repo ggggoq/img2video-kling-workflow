@@ -231,6 +231,58 @@ def test_connection_check_is_one_read_only_get_with_fixed_route_and_timeout():
     http.close()
 
 
+@pytest.mark.parametrize(
+    ("status", "kind"),
+    [(401, "auth"), (403, "auth"), (404, "endpoint"), (405, "endpoint"), (429, "http")],
+)
+def test_connection_check_classifies_http_failures_without_response_body(status, kind):
+    client, http, _requests = client_for(
+        lambda request: httpx.Response(
+            status,
+            text="POISON_SECRET https://signed.example",
+            request=request,
+        )
+    )
+
+    with pytest.raises(KlingError) as caught:
+        client.check_connection()
+
+    assert caught.value.kind == kind
+    assert "POISON_SECRET" not in str(caught.value)
+    assert "signed.example" not in str(caught.value)
+    http.close()
+
+
+def test_connection_check_classifies_transport_failure_as_network():
+    def fail(request):
+        raise httpx.ConnectError("POISON_SECRET", request=request)
+
+    client, http, _requests = client_for(fail)
+
+    with pytest.raises(KlingError) as caught:
+        client.check_connection()
+
+    assert caught.value.kind == "network"
+    assert "POISON_SECRET" not in str(caught.value)
+    http.close()
+
+
+def test_connection_check_classifies_nonzero_api_code_as_rejected():
+    client, http, _requests = client_for(
+        lambda request: httpx.Response(
+            200,
+            json={"code": 1201, "message": "POISON_SECRET", "request_id": "req-safe"},
+            request=request,
+        )
+    )
+
+    with pytest.raises(KlingError) as caught:
+        client.check_connection()
+
+    assert caught.value.kind == "api_rejected"
+    http.close()
+
+
 def test_create_element_posts_all_ordered_images_and_legacy_schema(prepared):
     client, http, requests = client_for(
         lambda request: httpx.Response(

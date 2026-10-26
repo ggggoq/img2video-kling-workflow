@@ -18,7 +18,7 @@ from pathlib import PureWindowsPath
 from typing import Mapping
 
 from .auth import encode_token
-from .client import BASE_URL, KlingClient
+from .client import BASE_URL, ConnectionResult, KlingClient, KlingError
 from .credentials import CredentialStore
 from .models import ProjectPaths, RunRecord, ShotPlan
 from .task_store import TaskStore
@@ -37,6 +37,15 @@ _GENERIC_ERROR = "命令执行失败，请检查本地任务状态和输入文�
 _CANCELLED_ERROR = "操作已取消"
 _USAGE_ERROR = "命令参数无效，请按固定命令格式重新输入"
 _PAID_CONFIRMATION_ERROR = "开始生成必须提供 --confirm-paid-request"
+_CONNECTION_FAILURE_BY_KIND = {
+    "credential": "无法读取可灵凭据，请重新设置凭据",
+    "auth": "可灵鉴权失败，请检查凭据和接口权限",
+    "endpoint": "可灵北京接口不支持当前连接检查路径",
+    "network": "无法连接可灵北京 API，请检查网络后重试",
+    "invalid_response": "可灵连接检查返回的数据结构无效",
+    "api_rejected": "可灵接口拒绝了连接检查请求",
+    "http": "可灵连接检查收到异常 HTTP 响应",
+}
 _CLI_USAGE_MESSAGES = frozenset({_USAGE_ERROR, _PAID_CONFIRMATION_ERROR})
 _CLI_FAILURE_MESSAGES = frozenset(
     {
@@ -50,6 +59,7 @@ _CLI_FAILURE_MESSAGES = frozenset(
         "提示词 SHA 必须是 64 位十六进制字符串",
         "不支持的固定命令",
         "本地任务返回的数据结构无效",
+        *_CONNECTION_FAILURE_BY_KIND.values(),
         "项目目录不存在或包含链接/重解析点",
         "固定项目目录必须是普通目录",
         "固定项目目录创建时发生冲突",
@@ -334,13 +344,29 @@ def _dispatch(args: argparse.Namespace) -> dict[str, object]:
         client = _make_client(store)
         try:
             result = client.check_connection()
-        finally:
+        except KlingError as error:
+            kind = error.kind if type(error.kind) is str else None
+            message = _CONNECTION_FAILURE_BY_KIND.get(kind, _GENERIC_ERROR)
+            try:
+                _close_client(client)
+            except BaseException:
+                pass
+            raise _CliFailure(message) from None
+        except BaseException:
+            try:
+                _close_client(client)
+            except BaseException:
+                pass
+            raise
+        else:
             _close_client(client)
-        value = _json_value(result)
-        if not isinstance(value, dict):
+        if type(result) is not ConnectionResult:
             raise _CliFailure("可灵连接检查返回的数据结构无效")
-        value["ok"] = True
-        return value
+        return {
+            "ok": True,
+            "connected": True,
+            "element_count": result.element_count,
+        }
 
     if command == "generate":
         if args.confirm_paid_request is not True:

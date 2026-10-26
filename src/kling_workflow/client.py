@@ -55,8 +55,15 @@ _HTTP_LOG_FILTER_LOCK = threading.RLock()
 class KlingError(RuntimeError):
     """A safe, user-facing Kling client error."""
 
-    def __init__(self, message: str, *, request_id: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        request_id: str | None = None,
+        kind: str | None = None,
+    ) -> None:
         self.request_id = request_id
+        self.kind = kind
         super().__init__(message)
 
 
@@ -225,7 +232,7 @@ class KlingClient:
         )
         data = payload.get("data")
         if not isinstance(data, list):
-            raise KlingError("可灵连接检查返回的数据结构无效")
+            raise KlingError("可灵连接检查返回的数据结构无效", kind="invalid_response")
         return ConnectionResult(
             request_id=_safe_identifier(payload.get("request_id")),
             message=_safe_text(payload.get("message")),
@@ -456,9 +463,9 @@ class KlingClient:
         try:
             token = self._token_provider()
         except Exception:
-            raise KlingError("无法取得可灵访问令牌") from None
+            raise KlingError("无法取得可灵访问令牌", kind="credential") from None
         if not isinstance(token, str) or not token:
-            raise KlingError("无法取得可灵访问令牌") from None
+            raise KlingError("无法取得可灵访问令牌", kind="credential") from None
         headers = {
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
@@ -482,7 +489,15 @@ class KlingClient:
                     status_code = response.status_code
                     if method == "POST" and (status_code >= 500 or status_code == 408):
                         raise NetworkUnknownOutcome() from None
-                    raise KlingError(f"可灵请求失败（HTTP {status_code}）") from None
+                    if status_code in {401, 403}:
+                        kind = "auth"
+                    elif status_code in {404, 405}:
+                        kind = "endpoint"
+                    else:
+                        kind = "http"
+                    raise KlingError(
+                        f"可灵请求失败（HTTP {status_code}）", kind=kind
+                    ) from None
                 response_payload = response.json()
         except NetworkUnknownOutcome:
             raise
@@ -491,21 +506,23 @@ class KlingClient:
         except httpx.HTTPError as exc:
             if method == "POST":
                 raise NetworkUnknownOutcome() from None
-            raise KlingError(f"可灵网络请求失败：{type(exc).__name__}") from None
+            raise KlingError(
+                f"可灵网络请求失败：{type(exc).__name__}", kind="network"
+            ) from None
         except (ValueError, json.JSONDecodeError):
             if method == "POST":
                 raise NetworkUnknownOutcome() from None
-            raise KlingError("可灵接口返回了无效 JSON") from None
+            raise KlingError("可灵接口返回了无效 JSON", kind="invalid_response") from None
 
         if not isinstance(response_payload, Mapping):
             if method == "POST":
                 raise NetworkUnknownOutcome() from None
-            raise KlingError("可灵接口返回的数据结构无效")
+            raise KlingError("可灵接口返回的数据结构无效", kind="invalid_response")
         code = response_payload.get("code")
         if isinstance(code, bool) or not isinstance(code, int):
             if method == "POST":
                 raise NetworkUnknownOutcome() from None
-            raise KlingError("可灵接口返回的数据结构无效")
+            raise KlingError("可灵接口返回的数据结构无效", kind="invalid_response")
         if code != 0:
             safe_request_id = _safe_identifier(
                 response_payload.get("request_id"), sensitive_values=sensitive_values
@@ -514,7 +531,9 @@ class KlingClient:
             message = f"可灵接口失败：{safe_message or '未知错误'}"
             if safe_request_id:
                 message += f"；request_id={safe_request_id}"
-            raise KlingError(message, request_id=safe_request_id)
+            raise KlingError(
+                message, request_id=safe_request_id, kind="api_rejected"
+            )
         return _safe_response(response_payload, sensitive_values)
 
 

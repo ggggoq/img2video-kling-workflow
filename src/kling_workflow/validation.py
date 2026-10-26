@@ -17,6 +17,7 @@ import numpy as np
 
 _REPORT_NAME = "视频校验.json"
 _MAX_DURATION_SECONDS = 10.25
+_FRAME_POSITION_TOLERANCE = 0.25
 _BACKEND_NAME = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 _REPARSE_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
@@ -136,9 +137,14 @@ def validate_video(
                                     if seeked is not True:
                                         errors.append(f"视频{label}无法定位解码")
                                         continue
+                                    if not _frame_position_matches(capture, index):
+                                        errors.append(f"视频{label}实际定位位置与目标帧不一致")
+                                        continue
                                     success, frame = capture.read()
                                     if success is not True or not _valid_frame(frame, width, height):
                                         errors.append(f"视频{label}无法解码或帧尺寸无效")
+                                    if not _frame_position_matches(capture, index + 1):
+                                        errors.append(f"视频{label}解码后的帧位置与目标不一致")
                                 except Exception:
                                     errors.append(f"视频{label}无法安全解码")
             except Exception:
@@ -214,6 +220,19 @@ def _valid_frame(frame: object, width: int, height: int) -> bool:
     if frame.ndim == 3 and frame.shape[2] <= 0:
         return False
     return int(frame.shape[1]) == width and int(frame.shape[0]) == height
+
+
+def _frame_position_matches(capture: object, expected: int) -> bool:
+    try:
+        value = capture.get(cv2.CAP_PROP_POS_FRAMES)
+        if not isinstance(value, (int, float, np.integer, np.floating)) or isinstance(
+            value, (bool, np.bool_)
+        ):
+            return False
+        position = float(value)
+        return math.isfinite(position) and abs(position - expected) <= _FRAME_POSITION_TOLERANCE
+    except Exception:
+        return False
 
 
 def _identity(metadata: os.stat_result) -> tuple[int, int, int, int]:

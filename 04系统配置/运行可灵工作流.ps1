@@ -47,12 +47,19 @@ switch ($Command) {
     }
 }
 
+$PreviousProjectRoot = [System.Environment]::GetEnvironmentVariable('KLING_WORKFLOW_PROJECT_ROOT', 'Process')
 Push-Location $ProjectRoot
 try {
+    $env:KLING_WORKFLOW_PROJECT_ROOT = $ProjectRoot
     & $ProjectPython -m kling_workflow.cli @CliArguments
     if ($LASTEXITCODE -ne 0) {
         throw '可灵工作流执行失败；请查看上一条中文错误。'
     }
 } finally {
+    if ($null -eq $PreviousProjectRoot) {
+        Remove-Item Env:KLING_WORKFLOW_PROJECT_ROOT -ErrorAction SilentlyContinue
+    } else {
+        [System.Environment]::SetEnvironmentVariable('KLING_WORKFLOW_PROJECT_ROOT', $PreviousProjectRoot, 'Process')
+    }
     Pop-Location
 }

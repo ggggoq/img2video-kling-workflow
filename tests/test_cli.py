@@ -9,6 +9,10 @@ import sys
 from pathlib import Path
 
 import pytest
+import kling_workflow.cli as _cli_module
+
+
+_ORIGINAL_PROJECT_ROOT = _cli_module._project_root
 
 
 class FakeRecord:
@@ -453,6 +457,122 @@ def test_production_workflow_injects_real_validator_without_duplicate_report(mon
     assert validation_calls == [(candidate, False)]
 
 
+def _make_marked_project(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "kling-image-to-video-workflow"\n', encoding="utf-8"
+    )
+    (root / "src" / "kling_workflow").mkdir(parents=True, exist_ok=True)
+    (root / "04系统配置").mkdir(exist_ok=True)
+    return root
+
+
+def test_project_root_uses_valid_wrapper_root_before_cwd(cli_env, monkeypatch, tmp_path):
+    cli, *_ = cli_env
+    monkeypatch.setattr(cli, "_project_root", _ORIGINAL_PROJECT_ROOT)
+    wrapper_root = _make_marked_project(tmp_path / "wrapper project")
+    cwd_root = _make_marked_project(tmp_path / "cwd project")
+    monkeypatch.chdir(cwd_root)
+    monkeypatch.setenv("KLING_WORKFLOW_PROJECT_ROOT", str(wrapper_root))
+
+    assert cli._project_root() == wrapper_root.resolve()
+
+
+def test_project_root_invalid_wrapper_env_fails_closed_even_with_marked_cwd(cli_env, monkeypatch, tmp_path):
+    cli, *_ = cli_env
+    monkeypatch.setattr(cli, "_project_root", _ORIGINAL_PROJECT_ROOT)
+    cwd_root = _make_marked_project(tmp_path / "cwd project")
+    monkeypatch.chdir(cwd_root)
+    monkeypatch.setenv("KLING_WORKFLOW_PROJECT_ROOT", str(tmp_path / "unmarked"))
+
+    with pytest.raises(cli._CliFailure):
+        cli._project_root()
+
+
+def test_project_root_accepts_only_valid_source_layout_or_marked_cwd(cli_env, monkeypatch, tmp_path):
+    cli, *_ = cli_env
+    monkeypatch.setattr(cli, "_project_root", _ORIGINAL_PROJECT_ROOT)
+    source_root = _make_marked_project(tmp_path / "source project")
+    fake_cli = source_root / "src" / "kling_workflow" / "cli.py"
+    fake_cli.write_text("", encoding="utf-8")
+    unmarked_cwd = tmp_path / "unmarked cwd"
+    unmarked_cwd.mkdir()
+    monkeypatch.chdir(unmarked_cwd)
+    monkeypatch.delenv("KLING_WORKFLOW_PROJECT_ROOT", raising=False)
+    monkeypatch.setattr(cli, "__file__", str(fake_cli))
+
+    assert cli._project_root() == source_root.resolve()
+
+    monkeypatch.setattr(cli, "__file__", str(tmp_path / "site-packages" / "kling_workflow" / "cli.py"))
+    with pytest.raises(cli._CliFailure):
+        cli._project_root()
+
+
+def test_project_root_rejects_unc_candidate(cli_env, monkeypatch, tmp_path):
+    cli, *_ = cli_env
+    monkeypatch.setattr(cli, "_project_root", _ORIGINAL_PROJECT_ROOT)
+    cwd_root = _make_marked_project(tmp_path / "cwd project")
+    monkeypatch.chdir(cwd_root)
+    monkeypatch.setenv("KLING_WORKFLOW_PROJECT_ROOT", r"\\server\share\project")
+
+    with pytest.raises(cli._CliFailure):
+        cli._project_root()
+
+
+def test_project_root_rejects_reparse_candidate_when_link_creation_is_available(cli_env, monkeypatch, tmp_path):
+    cli, *_ = cli_env
+    monkeypatch.setattr(cli, "_project_root", _ORIGINAL_PROJECT_ROOT)
+    target = _make_marked_project(tmp_path / "real target")
+    link = tmp_path / "linked project"
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory symbolic links unavailable: {type(exc).__name__}")
+    monkeypatch.setenv("KLING_WORKFLOW_PROJECT_ROOT", str(link))
+    with pytest.raises(cli._CliFailure):
+        cli._project_root()
+
+
+def test_project_root_rejects_synthetic_reparse_root_without_link_privilege(cli_env, monkeypatch, tmp_path):
+    cli, *_ = cli_env
+    monkeypatch.setattr(cli, "_project_root", _ORIGINAL_PROJECT_ROOT)
+    root = _make_marked_project(tmp_path / "marked root")
+    identity = (root.stat().st_dev, root.stat().st_ino)
+    original = cli._is_reparse
+
+    def marked_reparse(metadata):
+        if (metadata.st_dev, metadata.st_ino) == identity:
+            return True
+        return original(metadata)
+
+    monkeypatch.setattr(cli, "_is_reparse", marked_reparse)
+    monkeypatch.setenv("KLING_WORKFLOW_PROJECT_ROOT", str(root))
+
+    with pytest.raises(cli._CliFailure):
+        cli._project_root()
+
+
+def test_project_root_rejects_non_normalized_parent_components(cli_env, monkeypatch, tmp_path):
+    cli, *_ = cli_env
+    monkeypatch.setattr(cli, "_project_root", _ORIGINAL_PROJECT_ROOT)
+    root = _make_marked_project(tmp_path / "marked root")
+    monkeypatch.setenv("KLING_WORKFLOW_PROJECT_ROOT", str(root.parent / "unmarked" / ".." / root.name))
+
+    with pytest.raises(cli._CliFailure):
+        cli._project_root()
+
+
+def test_project_root_rejects_nonlocal_drive_candidates(cli_env, monkeypatch, tmp_path):
+    cli, *_ = cli_env
+    monkeypatch.setattr(cli, "_project_root", _ORIGINAL_PROJECT_ROOT)
+    root = _make_marked_project(tmp_path / "marked root")
+    monkeypatch.setattr(cli, "_is_local_project_path", lambda _path: False)
+    monkeypatch.setenv("KLING_WORKFLOW_PROJECT_ROOT", str(root))
+
+    with pytest.raises(cli._CliFailure):
+        cli._project_root()
+
+
 def test_cli_errors_never_echo_sensitive_payloads_or_backend_text(cli_env, monkeypatch, capsys):
     cli, *_ = cli_env
 
@@ -472,6 +592,96 @@ def test_cli_errors_never_echo_sensitive_payloads_or_backend_text(cli_env, monke
     assert "B" * 80 not in captured.err
 
 
+@pytest.mark.parametrize(
+    ("command", "failure_point", "exit_code"),
+    [
+        ("credential-status", "factory", "POISON_TEXT"),
+        ("check-connection", "client-factory", "0"),
+        ("check-connection", "method", "37"),
+        ("resume", "workflow-factory", "POISON_TEXT"),
+        ("resume", "workflow", "0"),
+        ("generate", "workflow", "POISON_TEXT"),
+        ("generate", "validator", "37"),
+        ("check-connection", "close", "POISON_TEXT"),
+    ],
+    ids=[
+        "credential-factory", "client-factory-zero", "connection-method", "workflow-factory",
+        "resume-method-zero", "generate-method", "validator-exit", "client-close",
+    ],
+)
+def test_dependency_system_exit_is_sanitized_in_a_process(command, failure_point, exit_code):
+    root = Path(__file__).resolve().parents[1]
+    probe = r'''
+import sys
+import kling_workflow.cli as cli
+
+command, point, exit_code = sys.argv[1:]
+poison = "POISON_TEXT C:\\private\\x.mp4 AK_PRIVATE JWT_PRIVATE https://host.invalid/x?signature=SIGNED_PRIVATE"
+def crash():
+    raise SystemExit(int(exit_code) if exit_code.isdigit() else poison)
+
+class Store:
+    def status(self):
+        return {"access-key": "ABSENT", "secret-key": "ABSENT"}
+    def read(self):
+        return "fake-ak", "fake-sk"
+class Client:
+    def check_connection(self):
+        if point == "method": crash()
+        return {"connected": True}
+    def close(self):
+        if point == "close": crash()
+class Workflow:
+    def resume(self, sku):
+        if point == "workflow": crash()
+    def generate(self, *args, **kwargs):
+        if point == "workflow": crash()
+        if point == "validator": cli.validate_video(None)
+cli._make_credential_store = (lambda: crash()) if point == "factory" else (lambda: Store())
+cli._make_client = (lambda store: crash()) if point == "client-factory" else (lambda store: Client())
+cli._make_workflow = (lambda *args, **kwargs: crash()) if point == "workflow-factory" else (lambda *args, **kwargs: Workflow())
+if point == "validator": cli.validate_video = lambda path: crash()
+args = {
+    "credential-status": ["credential-status"],
+    "check-connection": ["check-connection"],
+    "resume": ["resume", "--sku", "KF1"],
+    "generate": ["generate", "--sku", "KF1", "--prompt-sha", "a" * 64, "--confirm-paid-request"],
+}[command]
+raise SystemExit(cli.main(args))
+'''
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env["KLING_WORKFLOW_PROJECT_ROOT"] = str(root)
+    env["PYTHONIOENCODING"] = "utf-8"
+    completed = subprocess.run(
+        [sys.executable, "-c", probe, command, failure_point, exit_code],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="strict",
+        cwd=root,
+        env=env,
+    )
+
+    assert completed.returncode == 2
+    assert completed.stdout == ""
+    assert completed.stderr == "命令依赖异常退出，操作未完成\n"
+    for sensitive in ("POISON_TEXT", "C:\\private", "AK_PRIVATE", "JWT_PRIVATE", "SIGNED_PRIVATE", "host.invalid"):
+        assert sensitive not in completed.stdout + completed.stderr
+
+
+def test_cli_usage_error_keeps_safe_chinese_exit_code(cli_env, capsys):
+    result = invoke(cli_env, ["prepare"])
+    captured = capsys.readouterr()
+
+    assert result == 2
+    assert captured.out == ""
+    assert captured.err.count("\n") == 1
+    assert "命令参数无效" in captured.err
+    assert "Traceback" not in captured.err
+
+
 def test_powershell_entrypoints_keep_fixed_commands_and_offline_installer_contract():
     root = Path(__file__).resolve().parents[1]
     config = root / "04系统配置"
@@ -488,6 +698,8 @@ def test_powershell_entrypoints_keep_fixed_commands_and_offline_installer_contra
     assert "wheel==0.48.0" in installer
     assert "--no-deps" in installer
     assert "--no-build-isolation" in installer
+    assert "-e" in installer
+    assert "'--no-build-isolation', '-e', $ProjectRoot" in installer
     assert "$ProjectRoot" in installer
     for text in (installer, runner, credentials):
         assert "Invoke-Expression" not in text
@@ -503,6 +715,10 @@ def test_powershell_entrypoints_keep_fixed_commands_and_offline_installer_contra
     assert "save-prompt" not in runner
     assert "PYTHONPATH" not in runner
     assert "PYTHONPATH" not in credentials
+    for text in (runner, credentials):
+        assert "KLING_WORKFLOW_PROJECT_ROOT" in text
+        assert "GetEnvironmentVariable" in text
+        assert "Remove-Item Env:" in text or "SetEnvironmentVariable" in text
     assert "getpass" in credentials or "credential-set" in credentials
     assert "Read-Host" not in credentials
 
@@ -519,6 +735,7 @@ def test_fresh_venv_can_install_local_project_offline(tmp_path_factory):
     clean_root.mkdir()
     shutil.copy2(root / "pyproject.toml", clean_root / "pyproject.toml")
     shutil.copytree(root / "src" / "kling_workflow", clean_root / "src" / "kling_workflow")
+    shutil.copytree(root / "04系统配置", clean_root / "04系统配置")
 
     venv = scratch / "v"
     clean_env = dict(os.environ)
@@ -553,6 +770,123 @@ def test_fresh_venv_can_install_local_project_offline(tmp_path_factory):
         ],
     ]
     for command in commands:
-        result = subprocess.run(command, check=False, capture_output=True, text=True, env=clean_env)
+        result = subprocess.run(
+            command, check=False, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", env=clean_env
+        )
         assert result.returncode == 0, result.stderr[-2000:]
     assert result.stdout.strip() == "local CLI import OK"
+
+    # A normal non-editable install must resolve a valid marked cwd instead of venv/Lib.
+    init_result = subprocess.run(
+        [str(python), "-m", "kling_workflow.cli", "init"],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=clean_root,
+        env={key: value for key, value in clean_env.items() if key != "KLING_WORKFLOW_PROJECT_ROOT"},
+    )
+    assert init_result.returncode == 0, init_result.stderr
+    assert json.loads(init_result.stdout) == {
+        "ok": True,
+        "directories": [str(clean_root / name) for name in ("01效果参考视频", "02款号参考图", "03生成结果", "04系统配置")],
+    }
+    assert not (venv / "Lib" / "01效果参考视频").exists()
+    assert not (venv / "Lib" / "02款号参考图").exists()
+    assert not (venv / "Lib" / "03生成结果").exists()
+
+    # Invalid cwd with no wrapper environment fails safely without touching site-packages.
+    invalid_cwd = scratch / "unmarked"
+    invalid_cwd.mkdir()
+    failed_init = subprocess.run(
+        [str(python), "-m", "kling_workflow.cli", "init"],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=invalid_cwd,
+        env={key: value for key, value in clean_env.items() if key != "KLING_WORKFLOW_PROJECT_ROOT"},
+    )
+    assert failed_init.returncode == 2
+    assert failed_init.stdout == ""
+    assert "项目目录" in failed_init.stderr
+    assert not (venv / "Lib" / "01效果参考视频").exists()
+    assert list(invalid_cwd.iterdir()) == []
+
+    # Wrapper root allows installed CLI prepare/save-prompt calls from any cwd.
+    run_dir = clean_root / "03生成结果" / "KF1" / "20261026-000000"
+    run_dir.mkdir(parents=True)
+    analysis_path = run_dir / "analysis.json"
+    shots_path = run_dir / "shots.json"
+    analysis_path.write_text('{"动作":"展示"}', encoding="utf-8")
+    shots_path.write_text('[{"index":1,"duration":2,"prompt":"展示"}]', encoding="utf-8")
+    probe = r'''
+import sys
+from pathlib import Path
+import kling_workflow.cli as cli
+
+root = Path(sys.argv[1]).resolve()
+seen = []
+class Record:
+    run_dir = root / "03生成结果" / "KF1" / "20261026-000000"
+    status = "等待用户确认"
+class FakeWorkflow:
+    def __init__(self, paths, **kwargs):
+        seen.append(paths.root)
+    def prepare(self, sku):
+        return root / "03生成结果" / sku / "20261026-000001"
+    def save_prompt(self, *args):
+        return Record()
+cli.Workflow = FakeWorkflow
+assert cli.main(["prepare", "--sku", "KF1"]) == 0
+assert seen[-1] == root
+assert cli.main(["save-prompt", "--run", str(root / "03生成结果" / "KF1" / "20261026-000000"), "--analysis", str(root / "03生成结果" / "KF1" / "20261026-000000" / "analysis.json"), "--shots", str(root / "03生成结果" / "KF1" / "20261026-000000" / "shots.json")]) == 0
+assert seen[-1] == root
+'''
+    probe_env = dict(clean_env)
+    probe_env["KLING_WORKFLOW_PROJECT_ROOT"] = str(clean_root)
+    root_probe = subprocess.run(
+        [str(python), "-c", probe, str(clean_root)],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=invalid_cwd,
+        env=probe_env,
+    )
+    assert root_probe.returncode == 0, root_probe.stderr
+    assert len(root_probe.stdout.splitlines()) == 2
+
+    editable_install = subprocess.run(
+        [
+            str(python), "-m", "pip", "install", "--no-index", "--no-deps",
+            "--no-build-isolation", "-e", str(clean_root),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=clean_env,
+    )
+    assert editable_install.returncode == 0, editable_install.stderr[-2000:]
+    editable_probe = subprocess.run(
+        [
+            str(python), "-c",
+            "import kling_workflow.cli as c,sys; assert str(c._project_root()) == sys.argv[1]; print('ROOT_OK')",
+            str(clean_root),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=invalid_cwd,
+        env={key: value for key, value in clean_env.items() if key != "KLING_WORKFLOW_PROJECT_ROOT"},
+    )
+    assert editable_probe.returncode == 0, editable_probe.stderr
+    assert editable_probe.stdout.strip() == "ROOT_OK"

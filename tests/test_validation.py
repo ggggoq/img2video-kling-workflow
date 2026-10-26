@@ -22,6 +22,8 @@ class FakeCapture:
         failing_frames: set[int] | None = None,
         bad_shape: bool = False,
         set_ok: bool = True,
+        seek_mode: str = "normal",
+        wrong_read_position: float | None = None,
         backend: str = "FFMPEG",
     ) -> None:
         self.width = width
@@ -31,28 +33,45 @@ class FakeCapture:
         self.failing_frames = set(failing_frames or ())
         self.bad_shape = bad_shape
         self.set_ok = set_ok
+        self.seek_mode = seek_mode
+        self.wrong_read_position = wrong_read_position
         self.backend = backend
         self.position = 0
         self.requested: list[int] = []
+        self.observed_positions: list[float] = []
+        self.read_count = 0
         self.released = False
 
     def isOpened(self):
         return True
 
     def get(self, prop):
+        if prop == validation.cv2.CAP_PROP_POS_FRAMES:
+            position = (
+                self.wrong_read_position
+                if self.read_count and self.wrong_read_position is not None
+                else self.position
+            )
+            self.observed_positions.append(float(position))
+            return position
         values = {
             validation.cv2.CAP_PROP_FRAME_COUNT: self.frame_count,
             validation.cv2.CAP_PROP_FPS: self.fps,
             validation.cv2.CAP_PROP_FRAME_WIDTH: self.width,
             validation.cv2.CAP_PROP_FRAME_HEIGHT: self.height,
-            validation.cv2.CAP_PROP_POS_FRAMES: self.position,
         }
         return values.get(prop, 0)
 
     def set(self, prop, value):
         if prop == validation.cv2.CAP_PROP_POS_FRAMES:
-            self.position = int(value)
-            self.requested.append(self.position)
+            target = int(value)
+            self.requested.append(target)
+            if self.seek_mode == "normal":
+                self.position = target
+            elif self.seek_mode == "offset":
+                self.position = target + 1
+            elif self.seek_mode != "ignore":
+                raise AssertionError("unknown seek mode")
             return self.set_ok
         return False
 
@@ -63,6 +82,7 @@ class FakeCapture:
             return True, np.zeros((0, 0, 3), dtype=np.uint8)
         frame = np.zeros((self.height, self.width, 3), dtype=np.uint8)
         self.position += 1
+        self.read_count += 1
         return True, frame
 
     def getBackendName(self):
@@ -91,6 +111,7 @@ def test_validate_decodes_first_middle_and_last_and_serializes_safe_fields(video
     assert result.ok is True
     assert result.errors == []
     assert capture.requested == [0, 2, 4]
+    assert capture.observed_positions == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
     assert capture.released is True
     assert result.width == 90
     assert result.height == 160
@@ -101,6 +122,75 @@ def test_validate_decodes_first_middle_and_last_and_serializes_safe_fields(video
     assert set(result.to_dict()) == {
         "ok", "errors", "width", "height", "duration", "decoder_backend", "file_size", "sha256"
     }
+
+
+@pytest.mark.parametrize(
+    "capture",
+    [
+        FakeCapture(seek_mode="ignore"),
+        FakeCapture(seek_mode="offset"),
+        FakeCapture(wrong_read_position=500.0),
+        FakeCapture(wrong_read_position=float("nan")),
+    ],
+    ids=["ignored-seek", "off-by-one-seek", "wrong-post-read-position", "non-finite-post-read-position"],
+)
+def test_validate_rejects_unverifiable_target_frame_positions(video_file, capture):
+    result = validate_video(video_file, decoder=decoder_for(capture), write_report=False)
+
+    assert result.ok is False
+    assert result.errors
+    assert all("C:\\" not in error and "AK_PRIVATE" not in error for error in result.errors)
+    assert capture.released is True
+
+
+def test_real_opencv_seek_positions_are_verified_for_first_middle_last(tmp_path):
+    path = tmp_path / "real-position.mp4"
+    writer = validation.cv2.VideoWriter(
+        str(path), validation.cv2.VideoWriter_fourcc(*"mp4v"), 8.0, (90, 160)
+    )
+    if not writer.isOpened():
+        writer.release()
+        pytest.skip("本机 OpenCV 未提供 mp4v 编码器")
+    for index in range(16):
+        writer.write(np.full((160, 90, 3), index * 12, dtype=np.uint8))
+    writer.release()
+
+    class TrackingCapture:
+        def __init__(self, file_path):
+            self.capture = validation.cv2.VideoCapture(str(file_path))
+            self.positions: list[float] = []
+            self.frame_means: list[float] = []
+
+        def isOpened(self):
+            return self.capture.isOpened()
+
+        def get(self, prop):
+            value = self.capture.get(prop)
+            if prop == validation.cv2.CAP_PROP_POS_FRAMES:
+                self.positions.append(float(value))
+            return value
+
+        def set(self, prop, value):
+            return self.capture.set(prop, value)
+
+        def read(self):
+            success, frame = self.capture.read()
+            if success:
+                self.frame_means.append(float(frame.mean()))
+            return success, frame
+
+        def getBackendName(self):
+            return self.capture.getBackendName()
+
+        def release(self):
+            self.capture.release()
+
+    capture = TrackingCapture(path)
+    result = validate_video(path, decoder=lambda _path: capture, write_report=False)
+
+    assert result.ok is True, result.errors
+    assert capture.positions == pytest.approx([0, 1, 7, 8, 15, 16], abs=0.25)
+    assert capture.frame_means == pytest.approx([0, 84, 180], abs=30)
 
 
 @pytest.mark.parametrize("frame_index", [0, 2, 4], ids=["first", "middle", "last"])

@@ -58,7 +58,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $ProjectInstallArguments = @(
     '-m', 'pip', 'install', '--disable-pip-version-check', '--no-index',
-    '--no-deps', '--no-build-isolation', $ProjectRoot
+    '--no-deps', '--no-build-isolation', '-e', $ProjectRoot
 )
 & $ProjectPython @ProjectInstallArguments
 if ($LASTEXITCODE -ne 0) {

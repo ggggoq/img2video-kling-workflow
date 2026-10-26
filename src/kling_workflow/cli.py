@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
 import os
 import re
 import stat
 import sys
+import tomllib
 from dataclasses import asdict, is_dataclass
 from enum import Enum
 from pathlib import Path
+from pathlib import PureWindowsPath
 from typing import Mapping
 
 from .auth import encode_token
@@ -25,6 +28,8 @@ _PROMPT_SHA = re.compile(r"^[0-9a-fA-F]{64}$")
 _MAX_JSON_BYTES = 1024 * 1024
 _OUTPUT_DIRS = ("01效果参考视频", "02款号参考图", "03生成结果", "04系统配置")
 _REPARSE_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+_PROJECT_ROOT_ENV = "KLING_WORKFLOW_PROJECT_ROOT"
+_PROJECT_NAME = "kling-image-to-video-workflow"
 
 
 class _CliUsageError(Exception):
@@ -41,9 +46,78 @@ class _FixedArgumentParser(argparse.ArgumentParser):
             raise _CliUsageError("开始生成必须提供 --confirm-paid-request")
         raise _CliUsageError("命令参数无效，请按固定命令格式重新输入")
 
+    def exit(self, status: int = 0, message: str | None = None) -> None:
+        raise _CliUsageError("命令参数无效，请按固定命令格式重新输入")
+
 
 def _project_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+    configured = os.environ.get(_PROJECT_ROOT_ENV)
+    if configured is not None:
+        root = _validated_project_root(configured)
+        if root is None:
+            raise _CliFailure("配置的项目目录无效或包含链接/重解析点")
+        return root
+
+    source_file = Path(os.path.abspath(__file__))
+    if len(source_file.parents) >= 3:
+        source_root = _validated_project_root(source_file.parents[2])
+        if source_root is not None:
+            return source_root
+
+    cwd_root = _validated_project_root(Path.cwd())
+    if cwd_root is not None:
+        return cwd_root
+    raise _CliFailure("无法定位有效的可灵工作流项目目录")
+
+
+def _validated_project_root(candidate: str | os.PathLike[str]) -> Path | None:
+    try:
+        raw = os.fspath(candidate)
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        windows_path = PureWindowsPath(raw)
+        if windows_path.drive.startswith("\\\\"):
+            return None
+        path = Path(raw)
+        if not path.is_absolute() or ".." in path.parts:
+            return None
+        if os.name == "nt":
+            drive, _tail = os.path.splitdrive(os.fspath(path))
+            if not drive or drive.startswith("\\\\") or not _is_local_project_path(path):
+                return None
+        _reject_reparse_components(path)
+        metadata = path.lstat()
+        if not stat.S_ISDIR(metadata.st_mode) or _is_reparse(metadata):
+            return None
+        root = path.resolve(strict=True)
+
+        pyproject = root / "pyproject.toml"
+        _reject_reparse_components(pyproject)
+        pyproject_metadata = pyproject.lstat()
+        if _is_reparse(pyproject_metadata) or not stat.S_ISREG(pyproject_metadata.st_mode):
+            return None
+        if pyproject_metadata.st_size > 256 * 1024:
+            return None
+        project = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        if not isinstance(project, dict) or project.get("project", {}).get("name") != _PROJECT_NAME:
+            return None
+        if not _safe_existing_directory(root / "src" / "kling_workflow"):
+            return None
+        if not _safe_existing_directory(root / "04系统配置"):
+            return None
+        return root
+    except Exception:
+        return None
+
+
+def _is_local_project_path(path: Path) -> bool:
+    if os.name != "nt":
+        return True
+    try:
+        drive_type = ctypes.windll.kernel32.GetDriveTypeW(str(path.anchor))
+        return drive_type not in {0, 1, 4}
+    except Exception:
+        return False
 
 
 def _make_credential_store() -> CredentialStore:
@@ -114,6 +188,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except _CliFailure as exc:
         _write_error(str(exc))
+        return 2
+    except SystemExit:
+        _write_error("命令依赖异常退出，操作未完成")
         return 2
     except KeyboardInterrupt:
         _write_error("操作已取消")

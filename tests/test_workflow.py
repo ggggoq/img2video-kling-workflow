@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 import httpx
+import numpy as np
 from PIL import Image
 
 from kling_workflow.assets import PreparedAssets
@@ -20,6 +21,7 @@ from kling_workflow.models import ProjectPaths, RunRecord, ShotPlan, TaskStatus
 from kling_workflow.prompting import GARMENT_PROTECTION_SUFFIX
 from kling_workflow.task_store import TaskStore
 from kling_workflow.video_analysis import AnalysisManifest, VideoMetadata
+from kling_workflow.validation import validate_video
 from kling_workflow.workflow import ApprovalError, Workflow, WorkflowError
 
 
@@ -1062,6 +1064,63 @@ def test_video_validation_requires_explicit_success_contract(project, validator)
     assert list(run_dir.glob(".c-*.mp4")), "Failed validation evidence must remain in the run"
     assert not final.exists(), "Unvalidated media must never be published under its formal filename"
     assert project.store.load(run_dir).status is TaskStatus.DOWNLOADING
+
+
+def test_workflow_never_publishes_video_when_real_validator_cannot_confirm_seek_position(project):
+    class IgnoredSeekCapture:
+        def __init__(self):
+            self.position = 0
+            self.released = False
+
+        def isOpened(self):
+            return True
+
+        def get(self, prop):
+            import cv2
+
+            return {
+                cv2.CAP_PROP_FRAME_COUNT: 5,
+                cv2.CAP_PROP_FPS: 1.0,
+                cv2.CAP_PROP_FRAME_WIDTH: 90,
+                cv2.CAP_PROP_FRAME_HEIGHT: 160,
+                cv2.CAP_PROP_POS_FRAMES: self.position,
+            }.get(prop, 0)
+
+        def set(self, prop, _value):
+            import cv2
+
+            return prop == cv2.CAP_PROP_POS_FRAMES
+
+        def read(self):
+            frame = np.zeros((160, 90, 3), dtype=np.uint8)
+            self.position += 1
+            return True, frame
+
+        def getBackendName(self):
+            return "FFMPEG"
+
+        def release(self):
+            self.released = True
+
+    run_dir = prepare_waiting(project)
+    project.client.attach_run(run_dir)
+    capture = IgnoredSeekCapture()
+    project.workflow.validator = lambda path: validate_video(
+        path, decoder=lambda _path: capture, write_report=False
+    )
+    final = run_dir / f"KF1_{run_dir.name}.mp4"
+
+    with pytest.raises(WorkflowError, match="未通过真实视频校验"):
+        project.workflow.generate(
+            "KF1", project.store.load(run_dir).prompt_sha256, paid_confirmation=True
+        )
+
+    transaction = project.workflow._read_metadata(run_dir)["download_transaction"]
+    assert transaction["status"] == "downloaded"
+    assert list(run_dir.glob(".c-*.mp4"))
+    assert not final.exists()
+    assert not (run_dir / "视频校验.json").exists()
+    assert capture.released is True
 
 
 @pytest.mark.parametrize(

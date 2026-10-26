@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import gc
 import json
 import math
 import os
 import re
 import stat
 import sys
+import threading
 import tomllib
 from dataclasses import asdict, is_dataclass
 from enum import Enum
@@ -180,8 +182,8 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     try:
         args = _build_parser().parse_args(argv)
-        result = _dispatch(args)
-        _write_line(sys.stdout, _json_line(result))
+        output_line = _dispatch_with_unraisable_guard(args)
+        _write_line(sys.stdout, output_line)
         return 0
     except _CliUsageError as exc:
         _write_error(str(exc))
@@ -198,6 +200,37 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         _write_error("命令执行失败，请检查本地任务状态和输入文件")
         return 2
+
+
+def _dispatch_with_unraisable_guard(args: argparse.Namespace) -> str:
+    previous_hook = sys.unraisablehook
+    cli_thread_id = threading.get_ident()
+    observed = [False]
+
+    def scoped_unraisable_hook(details: object) -> None:
+        if threading.get_ident() == cli_thread_id:
+            observed[0] = True
+            return
+        previous_hook(details)
+
+    output_line: str | None = None
+    try:
+        sys.unraisablehook = scoped_unraisable_hook
+        try:
+            result = _dispatch(args)
+            gc.collect()
+            if not observed[0]:
+                output_line = _json_line(result)
+        finally:
+            gc.collect()
+    finally:
+        sys.unraisablehook = previous_hook
+
+    if observed[0]:
+        raise _CliFailure("命令依赖异常退出，操作未完成")
+    if output_line is None:
+        raise _CliFailure("命令执行失败，请检查本地任务状态和输入文件")
+    return output_line
 
 
 def _dispatch(args: argparse.Namespace) -> dict[str, object]:

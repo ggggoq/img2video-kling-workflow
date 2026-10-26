@@ -671,6 +671,189 @@ raise SystemExit(cli.main(args))
         assert sensitive not in completed.stdout + completed.stderr
 
 
+@pytest.mark.parametrize(
+    ("finalizer_kind", "cyclic", "dispatch_fails", "destroy_at"),
+    [
+        ("system-exit-text", False, False, "factory"),
+        ("system-exit-zero", False, False, "factory"),
+        ("system-exit-37", False, False, "factory"),
+        ("runtime-error", False, False, "factory"),
+        ("system-exit-text", True, False, "factory"),
+        ("system-exit-text", True, True, "factory"),
+        ("system-exit-text", False, False, "client"),
+        ("system-exit-zero", False, False, "client"),
+        ("system-exit-37", False, False, "client"),
+    ],
+)
+def test_cli_finalizer_failures_are_sanitized_and_never_report_success(
+    finalizer_kind, cyclic, dispatch_fails, destroy_at
+):
+    root = Path(__file__).resolve().parents[1]
+    probe = r'''
+import sys
+import kling_workflow.cli as cli
+
+kind, cyclic, dispatch_fails, destroy_at = sys.argv[1:]
+cyclic = cyclic == "True"
+dispatch_fails = dispatch_fails == "True"
+poison = "POISON_TEXT C:\\private\\x.mp4 AK_PRIVATE JWT_PRIVATE https://host.invalid/x?signature=SIGNED_PRIVATE"
+original_hook = sys.unraisablehook
+
+class BadFinalizer:
+    def __init__(self):
+        if cyclic:
+            self.cycle = self
+    def __del__(self):
+        if kind == "runtime-error":
+            raise RuntimeError(poison)
+        if kind == "system-exit-zero":
+            raise SystemExit(0)
+        if kind == "system-exit-37":
+            raise SystemExit(37)
+        raise SystemExit(poison)
+
+class Store:
+    def status(self):
+        return {"access-key": "ABSENT", "secret-key": "ABSENT"}
+
+class Client(BadFinalizer):
+    def check_connection(self):
+        return {"connected": True}
+    def close(self):
+        pass
+
+def make_store():
+    if destroy_at == "factory":
+        bad = BadFinalizer()
+        del bad
+    return Store()
+
+cli._make_credential_store = make_store
+if destroy_at == "client":
+    cli._make_client = lambda _store: Client()
+if dispatch_fails:
+    def fail_status(self):
+        bad = BadFinalizer()
+        del bad
+        raise SystemExit(poison)
+    Store.status = fail_status
+
+args = ["check-connection"] if destroy_at == "client" else ["credential-status"]
+result = cli.main(args)
+restored = sys.unraisablehook is original_hook
+raise SystemExit(result if restored else 91)
+'''
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env["KLING_WORKFLOW_PROJECT_ROOT"] = str(root)
+    env["PYTHONIOENCODING"] = "utf-8"
+    completed = subprocess.run(
+        [sys.executable, "-c", probe, finalizer_kind, str(cyclic), str(dispatch_fails), destroy_at],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="strict",
+        cwd=root,
+        env=env,
+    )
+
+    assert completed.returncode == 2
+    assert completed.stdout == ""
+    assert completed.stderr == "命令依赖异常退出，操作未完成\n"
+    for sensitive in (
+        "POISON_TEXT", "C:\\private", "AK_PRIVATE", "JWT_PRIVATE", "SIGNED_PRIVATE",
+        "host.invalid", "Traceback", "Exception ignored",
+    ):
+        assert sensitive not in completed.stdout + completed.stderr
+
+
+def test_cli_unraisable_guard_forwards_other_thread_events_and_restores_hook():
+    root = Path(__file__).resolve().parents[1]
+    probe = r'''
+import sys
+import threading
+import kling_workflow.cli as cli
+
+events = []
+def original_hook(_unraisable):
+    events.append(threading.get_ident())
+sys.unraisablehook = original_hook
+original_hook_object = sys.unraisablehook
+poison = "POISON_TEXT C:\\private\\x.mp4 AK_PRIVATE JWT_PRIVATE https://host.invalid/x?signature=SIGNED_PRIVATE"
+
+class BadFinalizer:
+    def __del__(self):
+        raise RuntimeError(poison)
+
+class Store:
+    def status(self):
+        guard_was_installed.append(sys.unraisablehook is not original_hook_object)
+        def worker():
+            bad = BadFinalizer()
+            del bad
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+        return {"access-key": "ABSENT", "secret-key": "ABSENT"}
+
+cli._make_credential_store = lambda: Store()
+guard_was_installed = []
+result = cli.main(["credential-status"])
+restored = sys.unraisablehook is original_hook_object
+raise SystemExit(
+    0 if result == 0 and restored and guard_was_installed == [True] and len(events) == 1 else 91
+)
+'''
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env["KLING_WORKFLOW_PROJECT_ROOT"] = str(root)
+    env["PYTHONIOENCODING"] = "utf-8"
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="strict",
+        cwd=root,
+        env=env,
+    )
+
+    assert completed.returncode == 0
+    assert completed.stdout == '{"access-key":"ABSENT","secret-key":"ABSENT"}\n'
+    assert completed.stderr == ""
+
+
+def test_importing_cli_does_not_replace_unraisable_hook():
+    root = Path(__file__).resolve().parents[1]
+    probe = r'''
+import sys
+def sentinel(_details):
+    pass
+sys.unraisablehook = sentinel
+expected_hook = sys.unraisablehook
+import kling_workflow.cli
+raise SystemExit(0 if sys.unraisablehook is expected_hook else 91)
+'''
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="strict",
+        cwd=root,
+        env=env,
+    )
+
+    assert completed.returncode == 0
+    assert completed.stdout == ""
+    assert completed.stderr == ""
+
+
 def test_cli_usage_error_keeps_safe_chinese_exit_code(cli_env, capsys):
     result = invoke(cli_env, ["prepare"])
     captured = capsys.readouterr()

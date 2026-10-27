@@ -38,6 +38,8 @@ from .local_audit import write_local_audit
 from .prompting import PromptError, build_video_payload, prompt_sha256, render_prompt_markdown
 from .task_store import TaskStore, _record_path, _validate_sku_segment
 from .video_analysis import (
+    ANALYSIS_VERSION,
+    DECODE_CONFIG,
     SEMANTIC_FIELDS,
     AnalysisManifest,
     VideoAnalysisError,
@@ -541,6 +543,7 @@ class Workflow:
             self._write_exclusive(run_path / _ANALYSIS_NAME, analysis_payload)
             self._write_exclusive(run_path / _PROMPT_NAME, prompt_payload)
             self._write_metadata(run_path, next_metadata)
+            self._promote_semantic_cache(parsed_analysis)
             if self.processing_log is not None:
                 recorder = getattr(self.processing_log, "record_step", None)
                 if callable(recorder):
@@ -554,6 +557,21 @@ class Workflow:
                 run_path,
                 status=TaskStatus.WAITING_APPROVAL,
                 prompt_sha256=digest,
+            )
+
+    def _promote_semantic_cache(self, analysis: Mapping[str, object]) -> None:
+        manifest = analysis.get("video_manifest")
+        rows = manifest.get("videos") if isinstance(manifest, Mapping) else None
+        if not isinstance(rows, list):
+            return
+        for row in rows:
+            if not isinstance(row, Mapping) or row.get("status") != "success":
+                continue
+            path, review = row.get("path"), row.get("semantic_review")
+            if not isinstance(path, str) or not isinstance(review, Mapping):
+                continue
+            self.video_cache.promote_semantic_review(
+                path, ANALYSIS_VERSION, DECODE_CONFIG, review
             )
 
     def _same_prompt_transaction(
@@ -1105,13 +1123,26 @@ class Workflow:
             return False
         return None
 
-    def resume_local_validation(self, sku: str) -> RunRecord:
+    def resume_local_validation(
+        self, sku: str, version: str, *, task_id: str | None = None
+    ) -> RunRecord:
         """Complete an externally imported candidate using only persisted local evidence."""
-        run_dir = self._find_latest_run(sku)
-        if run_dir is None:
-            raise WorkflowError("该款号没有可本地恢复的任务")
+        try:
+            _validate_sku_segment(sku)
+        except (TypeError, ValueError):
+            raise WorkflowError("款号必须是有效的 Windows 单级目录名") from None
+        if not isinstance(version, str) or not re.fullmatch(r"v\d{3,}", version):
+            raise WorkflowError("本地恢复必须指定有效的 v001 版本号")
+        run_dir = self._version_run_dir(sku, version)
+        if not run_dir.exists():
+            raise WorkflowError("指定版本没有可本地恢复的任务")
+        run_dir = self._assert_safe_run_dir(run_dir, sku)
         with _locked(run_dir / ".workflow.lock"):
             run = self._load_run(run_dir)
+            if run.sku != sku or run_dir.name != version:
+                raise WorkflowError("指定版本与款号任务记录不匹配")
+            if task_id is not None and run.video_task_id != task_id:
+                raise WorkflowError("指定 task-id 与本地任务不匹配")
             metadata = self._read_metadata(run_dir)
             transaction = metadata.get("download_transaction")
             if (

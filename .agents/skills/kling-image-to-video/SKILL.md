@@ -27,8 +27,10 @@ $ProjectRoot = 'F:\桌面 历史资料\个人资料总\gggpt\项目\02图生视�
 
 ```powershell
 & "$ProjectRoot\04系统配置\运行可灵工作流.ps1" -Command 人工水印复核 -RunDirectory $RunDirectory -Evidence '逐帧核验确认未见水印'
-& "$ProjectRoot\04系统配置\运行可灵工作流.ps1" -Command 本地恢复水印复核 -Sku KF123456
+& "$ProjectRoot\04系统配置\运行可灵工作流.ps1" -Command 本地恢复水印复核 -Sku KF123456 -Version v001 -TaskId api-task-123
 ```
+
+本地恢复必须显式指定版本；`-TaskId` 可选，提供时会与该版本记录中的 API task ID 比对。不得按“最新版本”替代待处理旧版本。
 
 每款号只建一个素材文件夹，放 `需求.txt`、`审核标准.txt`、主参考图、服装细节参考、场景参考和动作参考视频；需求文件逐项显式映射角色，不能按文件名猜。提示词作者阶段可查询可灵官方公开资料，但只访问公开文档，绝不自动上传本地图片、视频、提示词记录、凭据或私密路径。视频解码与动作分析留在本地，零网络、零凭据读取。
 

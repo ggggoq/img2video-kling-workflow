@@ -282,6 +282,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     local_validation = sub.add_parser("resume-local-validation", add_help=False)
     local_validation.add_argument("--sku", required=True)
+    local_validation.add_argument("--version", required=True)
+    local_validation.add_argument("--task-id")
 
     save = sub.add_parser("save-prompt", add_help=False)
     save.add_argument("--run", type=Path, required=True)
@@ -578,7 +580,9 @@ def _dispatch(
 
     if command == "resume-local-validation":
         workflow = _make_workflow(root, local_validation=True, processing_log=processing_log)
-        return _run_record_result(workflow.resume_local_validation(args.sku))
+        return _run_record_result(
+            workflow.resume_local_validation(args.sku, args.version, task_id=args.task_id)
+        )
 
     if command == "credential-status":
         store = _make_credential_store()

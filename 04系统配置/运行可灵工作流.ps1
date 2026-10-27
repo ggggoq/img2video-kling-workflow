@@ -1,12 +1,16 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('初始化', '分析款号', '检查凭据', '设置凭据', '检查连接', '开始生成', '继续查询')]
+    [ValidateSet('初始化', '分析款号', '检查凭据', '设置凭据', '检查连接', '开始生成', '继续查询', '人工水印复核', '本地恢复水印复核')]
     [string]$Command,
 
     [string]$Sku,
 
-    [string]$PromptSha
+    [string]$PromptSha,
+    [string]$Version,
+    [string]$TaskId,
+    [string]$Evidence,
+    [string]$RunDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -41,6 +45,17 @@ switch ($Command) {
     '继续查询' {
         if ([string]::IsNullOrWhiteSpace($Sku)) { throw '继续查询需要提供款号。' }
         $CliArguments = @('resume', '--sku', $Sku)
+    }
+    '人工水印复核' {
+        if ([string]::IsNullOrWhiteSpace($RunDirectory)) { throw '人工水印复核需要提供 RunDirectory。' }
+        if ([string]::IsNullOrWhiteSpace($Evidence)) { throw '人工水印复核需要记录逐帧人工复核证据。' }
+        $CliArguments = @('verify-no-watermark', '--run', $RunDirectory, '--evidence', $Evidence)
+    }
+    '本地恢复水印复核' {
+        if ([string]::IsNullOrWhiteSpace($Sku)) { throw '本地恢复水印复核需要提供款号。' }
+        if ($Version -notmatch '^v\d{3,}$') { throw '本地恢复水印复核需要提供 v001 格式版本号。' }
+        $CliArguments = @('resume-local-validation', '--sku', $Sku, '--version', $Version)
+        if (-not [string]::IsNullOrWhiteSpace($TaskId)) { $CliArguments += @('--task-id', $TaskId) }
     }
     default {
         throw '不支持的固定命令。'

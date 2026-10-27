@@ -4,7 +4,9 @@ import hashlib
 import json
 import math
 import os
+import re
 import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
@@ -162,6 +164,99 @@ class VideoAnalysisCache:
             _write_exclusive(entry_path, payload)
         return entry_path
 
+    def promote_semantic_review(
+        self,
+        video_path: str | Path,
+        analysis_version: str,
+        decode_config: Mapping[str, object],
+        semantic_review: Mapping[str, object],
+    ) -> bool:
+        """Promote a matching decode-only entry after a real structured review."""
+        temp_path: Path | None = None
+        try:
+            from .video_analysis import SEMANTIC_FIELDS
+
+            source = Path(video_path)
+            digest = _sha256_file(source)
+            config = _normalize_config(decode_config)
+            key = _cache_key(digest, analysis_version, config)
+            entry_path = self.root / f"{key}.json"
+            entry_metadata = entry_path.lstat()
+            if not stat.S_ISREG(entry_metadata.st_mode):
+                return False
+            entry = json.loads(entry_path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(entry, dict)
+                or entry.get("schema_version") != 1
+                or entry.get("source_sha256") != digest
+                or entry.get("analysis_version") != analysis_version
+                or entry.get("decode_config") != config
+            ):
+                return False
+            record = entry.get("record")
+            if (
+                not _is_complete_record(record, digest)
+                or record.get("semantic_analysis_status") != "semantic_pending"
+                or not _valid_semantic_review(semantic_review, SEMANTIC_FIELDS)
+            ):
+                return False
+            source_stat = source.stat()
+            resolved_path = str(source.resolve(strict=True))
+            if record.get("file_size_bytes") != source_stat.st_size:
+                return False
+            timeline = _timeline_from_review(str(semantic_review["动作时间轴"]))
+            shot_table = (
+                _shot_table_from_timeline(timeline, float(record["duration_seconds"]))
+                if timeline is not None
+                else None
+            )
+            if timeline is None or shot_table is None:
+                return False
+            upgraded = dict(record)
+            upgraded.update(
+                {
+                    "path": resolved_path,
+                    "absolute_path": resolved_path,
+                    "file_size_bytes": int(source_stat.st_size),
+                    "mtime_ns": int(source_stat.st_mtime_ns),
+                    "semantic_analysis_status": "semantic_complete",
+                    "semantic_review": dict(semantic_review),
+                    "action_timeline": timeline,
+                    "shot_table": shot_table,
+                    "camera_angle": _join_review(
+                        "机位高度", "景别", "构图", "运镜", review=semantic_review
+                    ),
+                    "person_orientation": _join_review(
+                        "身体朝向", "转身方向与角度", review=semantic_review
+                    ),
+                    "transitions": str(semantic_review["镜头连续性与真实切镜"]),
+                    "final_conclusion": str(semantic_review["未知与冲突"]),
+                }
+            )
+            if not _is_complete_record(upgraded, digest):
+                return False
+            entry["record"] = upgraded
+            payload = json.dumps(
+                entry, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+            ).encode("utf-8")
+            with tempfile.NamedTemporaryFile(
+                mode="wb", prefix=f".{key}.", suffix=".tmp", dir=self.root, delete=False
+            ) as stream:
+                temp_path = Path(stream.name)
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_path, entry_path)
+            temp_path = None
+            return True
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+            if temp_path is not None:
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
+            return False
+
 
 def _normalize_config(config: Mapping[str, object]) -> dict[str, object]:
     if not isinstance(config, Mapping):
@@ -242,11 +337,30 @@ def _is_complete_record(record: object, expected_digest: str) -> bool:
         if not isinstance(record.get(field), str) or not record[field].strip():
             return False
     if semantic_status == "semantic_complete":
-        required = {"动作时间轴", "分镜表", "镜头角度", "人物朝向", "衔接", "最终结论"}
-        if set(semantic_review) != required or any(
-            not isinstance(value, (str, list, dict)) or not value
-            or "待人工语义分析" in str(value) or "待复核" in str(value)
-            for value in semantic_review.values()
+        from .video_analysis import SEMANTIC_FIELDS
+
+        if not _valid_semantic_review(semantic_review, SEMANTIC_FIELDS):
+            return False
+        if not record["action_timeline"] or any(
+            not isinstance(item, Mapping)
+            or isinstance(item.get("timestamp_seconds"), bool)
+            or not isinstance(item.get("timestamp_seconds"), (int, float))
+            or not isinstance(item.get("action"), str)
+            or not item["action"].strip()
+            for item in record["action_timeline"]
+        ):
+            return False
+        if not record["shot_table"] or any(
+            not isinstance(item, Mapping)
+            or any(
+                isinstance(item.get(field), bool)
+                or not isinstance(item.get(field), (int, float))
+                for field in ("start", "end")
+            )
+            or item["end"] <= item["start"]
+            or not isinstance(item.get("description"), str)
+            or not item["description"].strip()
+            for item in record["shot_table"]
         ):
             return False
         if any(
@@ -265,6 +379,68 @@ def _is_complete_record(record: object, expected_digest: str) -> bool:
         ):
             return False
     return isinstance(record.get("contact_sheet"), str) and bool(record["contact_sheet"])
+
+
+def _valid_semantic_review(review: object, fields: object) -> bool:
+    if not isinstance(review, Mapping) or not isinstance(fields, (tuple, list)) or set(review) != set(fields):
+        return False
+    for value in review.values():
+        if not isinstance(value, str) or not value.strip():
+            return False
+        normalized = re.sub(r"\s+", "", value).casefold()
+        if any(
+            token in normalized
+            for token in (
+                "待复核", "待填写", "待分析", "待人工语义分析", "待补充", "待确认",
+                "根据证据填写", "按联系表记录", "具体记录", "观察结果",
+            )
+        ):
+            return False
+    anchors = ("动作时间轴", "机位高度", "身体朝向", "镜头连续性与真实切镜", "未知与冲突")
+    if any(re.sub(r"\s+", "", str(review[field])).casefold() in {"未知", "无", "n/a"} for field in anchors):
+        return False
+    return _timeline_from_review(str(review["动作时间轴"])) is not None
+
+
+def _timeline_from_review(value: str) -> list[dict[str, object]] | None:
+    matches = list(re.finditer(r"(?P<time>\d+(?:\.\d+)?)\s*秒\s*(?P<action>[^，。；;]+)", value))
+    if not matches:
+        return None
+    result = [
+        {"timestamp_seconds": float(match.group("time")), "action": match.group("action").strip()}
+        for match in matches
+    ]
+    if not all(item["action"] for item in result):
+        return None
+    timestamps = [float(item["timestamp_seconds"]) for item in result]
+    if any(not math.isfinite(value) or value < 0 for value in timestamps):
+        return None
+    if any(right <= left for left, right in zip(timestamps, timestamps[1:])):
+        return None
+    return result
+
+
+def _shot_table_from_timeline(
+    timeline: list[dict[str, object]], duration: float
+) -> list[dict[str, object]] | None:
+    if not math.isfinite(duration) or duration <= 0:
+        return None
+    rows: list[dict[str, object]] = []
+    for index, item in enumerate(timeline):
+        start = float(item["timestamp_seconds"])
+        end = (
+            float(timeline[index + 1]["timestamp_seconds"])
+            if index + 1 < len(timeline)
+            else duration
+        )
+        if start >= duration or end <= start:
+            return None
+        rows.append({"start": start, "end": end, "description": str(item["action"])})
+    return rows
+
+
+def _join_review(*fields: str, review: Mapping[str, object]) -> str:
+    return "；".join(f"{field}：{review[field]}" for field in fields)
 
 
 def _sha256_file(path: Path) -> str:

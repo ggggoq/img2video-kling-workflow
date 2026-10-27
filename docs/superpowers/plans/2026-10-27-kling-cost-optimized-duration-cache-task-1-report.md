@@ -104,3 +104,35 @@
 - `semantic_complete` 验证的是结构化语义记录合同；目前自动解码只写 `semantic_pending`，不会伪造完整语义。服装/人物一致性仍按 SKU 单独复核。
 - 技能压力场景的完整“无技能/有技能”代理评估未运行：该轮明确禁止创建子代理；新增的可执行操作契约和测试用例已本地检查。未实现动作模板。
 - `04系统配置/运行可灵工作流.ps1` 在轮次开始前已经有与本任务无关的未提交导入命令扩展；保留了工作区原改动并在该文件中添加本轮人工复核/本地恢复命令，但为避免把先前用户改动混入 fix commit，本轮未暂存该脚本。此两条包装命令需在后续明确整合时提交；CLI 与技能/运行说明已在本提交内。
+
+## Fix round 3：Sol scoped re-review 2
+
+### 修复文件
+
+- `src/kling_workflow/video_cache.py`：新增受控 `promote_semantic_review()`。只接受同一内容 SHA、分析版本、解码配置下已有的 `semantic_pending` 记录；必须提供当前 16 个 `SEMANTIC_FIELDS` 且不含待复核/待填写等占位的语义审核。动作时间轴需可解析为带秒数和动作描述的结构化条目，按相邻时间点与视频时长构造结构化分段 shot table；机位、朝向、镜头连续性及结论需要有真实内容。晋升原子替换缓存记录；不完整、占位、身份不符仍为非语义命中。跨款号相同 SHA 可完成晋升与命中，但服装/人物一致性并不写入共享缓存。
+- `src/kling_workflow/workflow.py`：`save_prompt()` 在 16 项语义审查通过并持久保存任务分析之后，实际调用缓存晋升 API。纯本地恢复改为必填 SKU + 版本，使用该版本侧车并核对记录归属；可选 `task_id` 若提供必须完全匹配，不读取最新版本、不查询远端、不重新提交。
+- `src/kling_workflow/cli.py`：`resume-local-validation` 现在必需 `--sku --version`，允许可选 `--task-id` 并传递到工作流校验。
+- `04系统配置/运行可灵工作流.ps1`：只把本轮必要最小增量纳入暂存版本：人工水印复核/本地恢复命令入口及 ValidateSet、所需参数；本地恢复要求 `-Version` 并可附 `-TaskId`。工作区原有的其他包装器改动保留在未暂存区域，没有带入本轮 commit。
+- `.agents/skills/kling-image-to-video/SKILL.md`、`项目运行说明.md`：恢复命令示例要求明确版本，可选 task ID 与指定版本绑定；明确禁止按最新版本替代待处理旧版本。
+- 测试：`tests/test_video_cache.py`、`tests/test_workflow.py`、`tests/test_cli.py`。没有新增或实现“一个参考视频建立一个动作模板”。
+
+### TDD 红 / 绿证据
+
+- 缺缓存晋升 API、CLI 版本参数与旧版恢复签名时，命令 `.\.venv\Scripts\python.exe -m pytest -q --basetemp=.pytest-tmp-round3-red tests/test_video_cache.py::test_pending_semantic_cache_can_be_promoted_for_same_analysis_across_skus tests/test_video_cache.py::test_semantic_cache_promotion_rejects_incomplete_review_or_identity tests/test_workflow.py::test_saving_real_structured_semantic_review_promotes_existing_decode_cache tests/test_workflow.py::test_external_api_task_uses_local_version_prompt_hash_and_pending_gate tests/test_cli.py::test_resume_local_validation_cli_targets_explicit_version_and_optional_task_id` 得到 **7 failed，退出码 1**；失败中明确包含晋升 API 不存在、`resume_local_validation` 不接受 `task_id`、CLI 不接受版本/task-id。此初始 workflow 夹具还多带一个非规范字段，随后按实际 16 字段合同修正，再验证生产晋升路径。
+- 修正语义字段夹具后，移除 workflow 晋升调用的端到端红灯命令 `.\.venv\Scripts\python.exe -m pytest -q --basetemp=.pytest-tmp-round3-workflow-red tests/test_workflow.py::test_saving_real_structured_semantic_review_promotes_existing_decode_cache` 因缓存仍为 `semantic_pending` 而失败（退出码 1）；恢复调用后通过。
+- 跨 SKU 晋升命令 `.\.venv\Scripts\python.exe -m pytest -q --basetemp=.pytest-tmp-round3-cross-red tests/test_video_cache.py::test_pending_semantic_cache_can_be_promoted_for_same_analysis_across_skus` 在仅同款路径允许晋升时失败（退出码 1）；按 SHA/分析版本/解码配置绑定并更新当前路径元数据后通过。
+- shot table 红灯命令 `.\.venv\Scripts\python.exe -m pytest -q --basetemp=.pytest-tmp-round3-shot-red tests/test_video_cache.py::test_pending_semantic_cache_can_be_promoted_for_same_analysis_across_skus` 证明此前晋升仍只生成无动作说明的默认单行 shot table（退出码 1）；从审核时间轴构造带边界和描述的分段后，定向三用例 **3 passed，退出码 0**。
+- 泛化语义负例命令 `.\.venv\Scripts\python.exe -m pytest -q --basetemp=.pytest-tmp-round3-generic-red "tests/test_video_cache.py::test_semantic_cache_promotion_rejects_incomplete_review_or_identity[generic]"` 证明“根据证据填写第八项观察结果”曾返回晋升成功（退出码 1）；拒绝泛化占位并改为具体 16 项观察后缓存聚焦批次 **11 passed，退出码 0**。
+- 聚焦用例：`.venv\Scripts\python.exe -m pytest -q --basetemp=.pytest-tmp-round3-green4 tests/test_video_cache.py tests/test_workflow.py::test_saving_real_structured_semantic_review_promotes_existing_decode_cache tests/test_workflow.py::test_external_api_task_uses_local_version_prompt_hash_and_pending_gate tests/test_cli.py::test_resume_local_validation_cli_targets_explicit_version_and_optional_task_id` — **12 passed，退出码 0**。
+- 最终受影响批次：`$env:PYTHONIOENCODING='utf-8'; .\.venv\Scripts\python.exe -m pytest -q --basetemp=.pytest-tmp-round3-final-focus tests/test_video_cache.py tests/test_video_analysis.py tests/test_workflow.py tests/test_cli.py tests/test_skill_contract.py tests/test_prompting.py tests/test_gemini_parity.py` — **318 passed, 2 skipped，退出码 0（294.23 秒）**。2 项跳过是当前 Windows 环境不能创建目录符号链接。
+- 正式目录只读集成：`.\.venv\Scripts\python.exe -m pytest -q --basetemp=.pytest-tmp-round3-formal tests/test_assets.py::test_readonly_integration_on_formal_materials_directory` — **1 passed，退出码 0**；正式素材目录样本无写入。
+- 包装脚本 PowerShell 7 门禁烟测：选择 `本地恢复水印复核`、提供 SKU 但不提供版本时命中“必须提供 v001 格式版本号”安全拒绝，退出码 1（预期拒绝，不触发 Python/CLI）。Windows PowerShell 5.1 对仓库原有无 BOM UTF-8 中文脚本显示解析错误；本轮未修改整个用户脚本编码，需在 PowerShell 7 中执行，或另行授权做编码兼容整理。
+- 最终 `git diff --check` 与 `git diff --cached --check` 均为**退出码 0**。本轮创建的 pytest 临时目录已清理。
+
+### IMPLEMENTER 自审与未解决风险
+
+- 语义缓存 pending 不会被当作 semantic hit。结构化审核保存成功后才尝试晋升；不满足 16 字段、时间轴结构、关键语义锚点、内容 SHA / 分析版本 / 解码配置或仍是 pending 占位时拒绝。测试验证了完整晋升、跨 SKU 内容复用、缺字段、占位内容、版本配置不符以及完整保存工作流。
+- 动作时间轴晋升解析当前要求时间项使用“秒”单位且带可见动作描述、时间递增且不超视频时长；不符合该本地结构时缓存仍保持 `semantic_pending`，任务审核/保存本身不会被缓存命中强行替代。分镜/镜头表由审核时间轴相邻时间段构造，并保留动作描述；“镜头连续性与真实切镜”字段单独作为衔接判断。
+- 本地恢复现在只定位指定版本；可选 task ID 不一致时在任何校验、发布或状态变更之前失败。v001 待处理、v002 已存在的合成端到端测试证明只完成 v001，且不增加 API 查询、下载或生成调用。
+- 日常包装脚本原有其他未提交更改均保留未暂存；暂存快照只包括新增人工复核/本地恢复入口、其 ValidateSet/参数以及指定版本/task-id 传递。报告、技能说明、运行说明和 Python 实现一并属于本轮任务改动。
+- 剩余风险：语义审核内容仍由操作者/上游分析者填写，本地解析仅验证结构与非占位锚点，不是独立视觉事实证明；未联网、未调用 MCP/凭证/真实付费接口。动作时间轴的自然语言时间样式若不符合当前解析规则会让缓存继续 pending，而不是错误晋升。Windows PowerShell 5.1 的无 BOM UTF-8 解析兼容性仍待独立处理。未创建动作模板。

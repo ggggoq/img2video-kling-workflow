@@ -105,6 +105,10 @@ class FakeWorkflow:
         self.calls.append(("complete_external_task", (), kwargs))
         return self.record
 
+    def resume_local_validation(self, sku, version, task_id=None):
+        self.calls.append(("resume_local_validation", (sku, version), {"task_id": task_id}))
+        return self.record
+
 
 @pytest.fixture
 def cli_env(tmp_path, monkeypatch):
@@ -388,6 +392,26 @@ def test_external_task_cli_requires_current_confirmation_and_uses_offline_workfl
     ]
     assert cli_env[6]["offline_workflows"] == 1
     assert cli_env[6]["local_validation_workflows"] == 0
+    assert cli_env[6]["stores"] == cli_env[6]["clients"] == 0
+
+
+def test_resume_local_validation_cli_targets_explicit_version_and_optional_task_id(cli_env, capsys):
+    result = invoke(
+        cli_env,
+        [
+            "resume-local-validation", "--sku", "KF1", "--version", "v001",
+            "--task-id", "mcp-task-1",
+        ],
+    )
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert json.loads(captured.out)["ok"] is True
+    assert cli_env[5].calls == [
+        ("resume_local_validation", ("KF1", "v001"), {"task_id": "mcp-task-1"})
+    ]
+    assert cli_env[6]["offline_workflows"] == 1
+    assert cli_env[6]["local_validation_workflows"] == 1
     assert cli_env[6]["stores"] == cli_env[6]["clients"] == 0
 
 

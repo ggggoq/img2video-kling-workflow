@@ -136,3 +136,25 @@
 - 本地恢复现在只定位指定版本；可选 task ID 不一致时在任何校验、发布或状态变更之前失败。v001 待处理、v002 已存在的合成端到端测试证明只完成 v001，且不增加 API 查询、下载或生成调用。
 - 日常包装脚本原有其他未提交更改均保留未暂存；暂存快照只包括新增人工复核/本地恢复入口、其 ValidateSet/参数以及指定版本/task-id 传递。报告、技能说明、运行说明和 Python 实现一并属于本轮任务改动。
 - 剩余风险：语义审核内容仍由操作者/上游分析者填写，本地解析仅验证结构与非占位锚点，不是独立视觉事实证明；未联网、未调用 MCP/凭证/真实付费接口。动作时间轴的自然语言时间样式若不符合当前解析规则会让缓存继续 pending，而不是错误晋升。Windows PowerShell 5.1 的无 BOM UTF-8 解析兼容性仍待独立处理。未创建动作模板。
+
+## Fix round 4：Sol scoped re-review 3
+
+### 修复内容
+
+- `src/kling_workflow/workflow.py`：`save_prompt()` 现在把待晋升分析与任务保存的原始 `metadata.video_manifest` 逐行比对；仅当状态、精确路径、SHA-256、文件名和绝对路径都与任务清单一致，且可信来源文件解析后仍处于当前 SKU 的 `01_素材库/<SKU>` 或 `02款号参考图/<SKU>` 根目录内，才将该可信解析路径交给语义缓存晋升 API。没有任务清单、行数不一致、字段篡改、跨 SKU 路径、越界/重解析路径时只跳过晋升，不对候选路径计算 SHA 或读缓存源文件。
+- `tests/test_workflow.py`：新增 legacy 恶意跨 SKU 路径负例，监视真实缓存哈希入口并断言外款路径未被读取、共享条目仍为 `semantic_pending`、`save_prompt` 未提交视频生成；新增 legacy 当前 SKU 正例，证明经任务 manifest 绑定的正常源仍能晋升。原 Gemini 工作流晋升端到端测试保留。
+- 没有更改或实现“一个参考视频建立一个动作模板”。
+
+### TDD 红 / 绿与验证
+
+- 先增加两项 legacy 回归，再执行：`..\ .venv\Scripts\python.exe -m pytest -q --basetemp=.pytest-tmp-round4-red tests/test_workflow.py::test_legacy_semantic_review_cannot_read_or_promote_another_sku_video tests/test_workflow.py::test_legacy_semantic_review_promotes_video_bound_to_current_sku` — **退出码 1；1 failed、1 passed**。红灯是目标缺陷：恶意 `KF2` 源文件确实进入缓存层 SHA 读取；合法本款晋升正例通过。
+- 最小绑定修复后聚焦：`\.venv\Scripts\python.exe -m pytest -q --basetemp=.pytest-tmp-round4-green tests/test_workflow.py::test_legacy_semantic_review_cannot_read_or_promote_another_sku_video tests/test_workflow.py::test_legacy_semantic_review_promotes_video_bound_to_current_sku tests/test_workflow.py::test_saving_real_structured_semantic_review_promotes_existing_decode_cache` — **退出码 0；3 passed**。
+- 受影响批次：`\.venv\Scripts\python.exe -m pytest -q --basetemp=.pytest-tmp-round4-focused tests/test_workflow.py tests/test_video_cache.py tests/test_video_analysis.py tests/test_prompting.py` — **退出码 0；200 passed（167.16 秒）**。ffmpeg 对合成无效 MP4 夹具输出 `moov atom not found` 诊断文本；pytest 全部通过。
+- `git diff --check` — **退出码 0**。
+
+### IMPLEMENTER 自审与风险
+
+- 候选行在任何缓存哈希/源读取前必须与准备阶段保存的任务清单匹配。旧布局不再因为缺少 Gemini 语义合同校验而允许任意 `video_manifest` 路径触发晋升。缓存仍按内容 SHA 跨 SKU 复用，但晋升的源路径必须属于当前 SKU 和当前任务清单。
+- 回归断言覆盖外款文件未进入缓存 SHA 读取入口，外款已存在的 pending 项未被晋升，并证明同款真实路径仍能正常晋升。负例停留在提示词保存阶段；视频生成调用列表为空。没有调用真实客户端或付费 API。
+- 仍保留前轮风险：语义内容真实性依赖人工/上游审阅；无水印需人工复核，未实现像素级自动证明；可灵远端速度字段合同待确认；Windows PowerShell 5.1 无 BOM UTF-8 解析兼容性未处理。未联网、未调用 MCP、凭证或付费服务。
+- 本轮没有运行完整 pytest 套件；批次限于 workflow、video cache、video analysis 与 prompting 受影响测试。此前被保留的工作区无关修改未纳入本轮改动。

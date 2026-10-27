@@ -543,7 +543,7 @@ class Workflow:
             self._write_exclusive(run_path / _ANALYSIS_NAME, analysis_payload)
             self._write_exclusive(run_path / _PROMPT_NAME, prompt_payload)
             self._write_metadata(run_path, next_metadata)
-            self._promote_semantic_cache(parsed_analysis)
+            self._promote_semantic_cache(parsed_analysis, metadata, run.sku)
             if self.processing_log is not None:
                 recorder = getattr(self.processing_log, "record_step", None)
                 if callable(recorder):
@@ -559,19 +559,91 @@ class Workflow:
                 prompt_sha256=digest,
             )
 
-    def _promote_semantic_cache(self, analysis: Mapping[str, object]) -> None:
-        manifest = analysis.get("video_manifest")
-        rows = manifest.get("videos") if isinstance(manifest, Mapping) else None
-        if not isinstance(rows, list):
+    def _promote_semantic_cache(
+        self,
+        analysis: Mapping[str, object],
+        metadata: Mapping[str, object],
+        sku: str,
+    ) -> None:
+        source_manifest = metadata.get("video_manifest")
+        candidate_manifest = analysis.get("video_manifest")
+        source_rows = (
+            source_manifest.get("videos")
+            if isinstance(source_manifest, Mapping)
+            else None
+        )
+        candidate_rows = (
+            candidate_manifest.get("videos")
+            if isinstance(candidate_manifest, Mapping)
+            else None
+        )
+        if (
+            not isinstance(source_rows, list)
+            or not isinstance(candidate_rows, list)
+            or len(source_rows) != len(candidate_rows)
+        ):
             return
-        for row in rows:
-            if not isinstance(row, Mapping) or row.get("status") != "success":
+
+        source_layout = metadata.get("source_layout")
+        if source_layout == "gemini":
+            source_root = self.paths.materials / sku
+        elif source_layout == "legacy_sku":
+            source_root = self.paths.root / "02款号参考图" / sku
+        else:
+            return
+        try:
+            self._require_safe_source_directory(source_root, "款号视频素材")
+            resolved_root = source_root.resolve(strict=True)
+        except (OSError, WorkflowError):
+            return
+
+        for source_row, row in zip(source_rows, candidate_rows, strict=True):
+            if (
+                not isinstance(source_row, Mapping)
+                or not isinstance(row, Mapping)
+                or source_row.get("status") != "success"
+                or row.get("status") != "success"
+            ):
                 continue
-            path, review = row.get("path"), row.get("semantic_review")
-            if not isinstance(path, str) or not isinstance(review, Mapping):
+            source_path_value = source_row.get("path")
+            source_sha = source_row.get("sha256")
+            candidate_path_value = row.get("path")
+            review = row.get("semantic_review")
+            if (
+                not isinstance(source_path_value, str)
+                or candidate_path_value != source_path_value
+                or not isinstance(source_sha, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", source_sha)
+                or row.get("sha256") != source_sha
+                or not isinstance(review, Mapping)
+            ):
+                continue
+
+            source_path = Path(source_path_value)
+            if not source_path.is_absolute():
+                if not source_path.parts or any(
+                    part in {"", ".", ".."} for part in source_path.parts
+                ):
+                    continue
+                source_path = source_root / source_path
+            if (
+                source_row.get("name", source_path.name) != source_path.name
+                or row.get("name", source_path.name) != source_path.name
+                or source_row.get("absolute_path", str(source_path))
+                != str(source_path.resolve(strict=False))
+                or row.get("absolute_path", str(source_path))
+                != source_row.get("absolute_path", str(source_path))
+            ):
+                continue
+            try:
+                _reject_reparse_components(source_path)
+                resolved_path = source_path.resolve(strict=True)
+                resolved_path.relative_to(resolved_root)
+                self._assert_regular_file(resolved_path)
+            except (OSError, ValueError, WorkflowError):
                 continue
             self.video_cache.promote_semantic_review(
-                path, ANALYSIS_VERSION, DECODE_CONFIG, review
+                resolved_path, ANALYSIS_VERSION, DECODE_CONFIG, review
             )
 
     def _same_prompt_transaction(

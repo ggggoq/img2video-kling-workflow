@@ -268,6 +268,67 @@ def reviewed_gemini_analysis(run_dir, extra=None):
     return result
 
 
+def seed_pending_semantic_cache(project, source):
+    from kling_workflow.video_analysis import ANALYSIS_VERSION, DECODE_CONFIG
+
+    sheet = source.parent / f"{source.stem}-cache-contact.png"
+    Image.new("RGB", (2, 2), (1, 2, 3)).save(sheet, format="PNG")
+    stat_result = source.stat()
+    project.workflow.video_cache.store(
+        {
+            "path": str(source),
+            "absolute_path": str(source.resolve()),
+            "status": "success",
+            "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "backend_name": "offline",
+            "frame_count": 4,
+            "fps": 1.0,
+            "width": 48,
+            "height": 32,
+            "duration_seconds": 10.0,
+            "sample_timestamps": [0.0, 1.0],
+            "scene_boundaries": [],
+            "contact_sheet": str(sheet),
+            "file_size_bytes": stat_result.st_size,
+            "mtime_ns": stat_result.st_mtime_ns,
+            "aspect_ratio": 1.5,
+            "decode_status": "complete",
+            "key_frames": [0.0],
+            "action_timeline": [{"timestamp_seconds": 0, "action": "待人工语义分析"}],
+            "shot_table": [{"start": 0.0, "end": 10.0}],
+            "camera_angle": "待人工语义分析",
+            "person_orientation": "待人工语义分析",
+            "transitions": "待人工语义分析",
+            "final_conclusion": "待人工语义分析",
+            "semantic_analysis_status": "semantic_pending",
+            "semantic_review": {},
+        },
+        ANALYSIS_VERSION,
+        DECODE_CONFIG,
+    )
+
+
+def valid_video_semantic_review():
+    return {
+        "动作时间轴": "0.00 秒正面站立，1.00 秒向右转身。",
+        "身体朝向": "正面转向侧面",
+        "转身方向与角度": "向右约 90 度",
+        "左右手动作": "左手自然下垂，右手轻触衣摆",
+        "手提物状态与换手": "全程未持物",
+        "步伐": "原地站立，无迈步",
+        "头部与视线": "转身时视线跟随朝向右侧",
+        "摆臂": "双臂自然小幅摆动",
+        "衣服整理": "转身前轻整左侧衣摆",
+        "插兜": "未出现插兜动作",
+        "机位高度": "平视机位",
+        "景别": "全身景别",
+        "构图": "人物居中且头顶留白",
+        "运镜": "固定机位，无推拉摇移",
+        "镜头连续性与真实切镜": "单一连续镜头，无真实切镜",
+        "未知与冲突": "未发现未知或冲突",
+    }
+
+
 def prepare_waiting(project):
     run_dir = project.workflow.prepare("KF1")
     project.client.attach_run(run_dir)
@@ -1520,6 +1581,65 @@ def test_saving_real_structured_semantic_review_promotes_existing_decode_cache(p
     assert lookup.hit is True
     assert lookup.semantic_hit is True
     assert lookup.record["semantic_review"] == review
+
+
+def test_legacy_semantic_review_cannot_read_or_promote_another_sku_video(project, monkeypatch):
+    from kling_workflow.video_analysis import ANALYSIS_VERSION, DECODE_CONFIG
+    import kling_workflow.video_cache as video_cache_module
+
+    run_dir = project.workflow.prepare("KF1")
+    own_source = project.root / "02款号参考图" / "KF1" / "reference.mp4"
+    other_source = project.root / "02款号参考图" / "KF2" / "evil.mp4"
+    other_source.parent.mkdir(parents=True)
+    other_source.write_bytes(b"other SKU private video bytes")
+    seed_pending_semantic_cache(project, other_source)
+    input_payload = json.loads((run_dir / "动作分镜分析-输入.json").read_text(encoding="utf-8"))
+    candidate = json.loads(json.dumps(input_payload["video_manifest"]))
+    row = candidate["videos"][0]
+    row.update(
+        {
+            "path": str(other_source),
+            "absolute_path": str(other_source.resolve()),
+            "sha256": hashlib.sha256(other_source.read_bytes()).hexdigest(),
+            "semantic_review": valid_video_semantic_review(),
+        }
+    )
+    reads = []
+    original_hash = video_cache_module._sha256_file
+
+    def observe_hash(path):
+        reads.append(str(path))
+        return original_hash(path)
+
+    monkeypatch.setattr(video_cache_module, "_sha256_file", observe_hash)
+    project.workflow.save_prompt(
+        run_dir, {"video_manifest": candidate}, valid_shots()
+    )
+
+    assert str(other_source) not in reads
+    lookup = project.workflow.video_cache.load(other_source, ANALYSIS_VERSION, DECODE_CONFIG)
+    assert lookup.hit is True
+    assert lookup.semantic_hit is False
+    assert lookup.record["semantic_analysis_status"] == "semantic_pending"
+    assert project.client.create_video_calls == []
+
+
+def test_legacy_semantic_review_promotes_video_bound_to_current_sku(project):
+    from kling_workflow.video_analysis import ANALYSIS_VERSION, DECODE_CONFIG
+
+    run_dir = project.workflow.prepare("KF1")
+    source = project.root / "02款号参考图" / "KF1" / "reference.mp4"
+    seed_pending_semantic_cache(project, source)
+    input_payload = json.loads((run_dir / "动作分镜分析-输入.json").read_text(encoding="utf-8"))
+    candidate = json.loads(json.dumps(input_payload["video_manifest"]))
+    candidate["videos"][0]["semantic_review"] = valid_video_semantic_review()
+
+    project.workflow.save_prompt(run_dir, {"video_manifest": candidate}, valid_shots())
+
+    lookup = project.workflow.video_cache.load(source, ANALYSIS_VERSION, DECODE_CONFIG)
+    assert lookup.hit is True
+    assert lookup.semantic_hit is True
+    assert lookup.record["semantic_analysis_status"] == "semantic_complete"
 
 
 def test_workflow_never_publishes_video_when_real_validator_cannot_confirm_seek_position(project):

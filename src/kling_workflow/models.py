@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from enum import StrEnum
+import math
 from pathlib import Path
 
 
@@ -20,11 +21,16 @@ class TaskStatus(StrEnum):
 @dataclass(frozen=True)
 class ShotPlan:
     index: int
-    duration: int
+    duration: int | float
     prompt: str
 
     def __post_init__(self) -> None:
-        if self.duration < 1:
+        if (
+            isinstance(self.duration, bool)
+            or not isinstance(self.duration, (int, float))
+            or not math.isfinite(float(self.duration))
+            or self.duration <= 0
+        ):
             raise ValueError("每段分镜至少 1 秒")
 
 
@@ -33,7 +39,36 @@ class ProjectPaths:
     root: Path
 
     @property
+    def materials(self) -> Path:
+        return self.root / "01_素材库"
+
+    @property
+    def pending(self) -> Path:
+        return self.root / "02_待审核"
+
+    @property
+    def approved(self) -> Path:
+        return self.root / "03_审核通过"
+
+    @property
+    def history(self) -> Path:
+        return self.root / "04_历史版本"
+
+    @property
+    def config(self) -> Path:
+        return self.root / "05_系统配置"
+
+    @property
+    def final(self) -> Path:
+        return self.root / "成片"
+
+    @property
     def results(self) -> Path:
+        return self.history if self.materials.is_dir() else self.root / "03生成结果"
+
+    def results_for(self, sku: str) -> Path:
+        if (self.materials / sku).is_dir():
+            return self.history
         return self.root / "03生成结果"
 
 

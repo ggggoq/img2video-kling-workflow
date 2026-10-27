@@ -6,6 +6,7 @@ import io
 import math
 import os
 import re
+import shutil
 import stat
 import tempfile
 from dataclasses import asdict, dataclass, field
@@ -18,29 +19,48 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 
 _ALLOWED_SUFFIXES = frozenset({".mp4", ".mov"})
-_SAMPLE_INTERVAL_SECONDS = 1.0
+_SAMPLE_INTERVAL_SECONDS = 0.25
 _SCENE_BOUNDARY_THRESHOLD = 0.60
 _MIN_SAMPLE_GAP_SECONDS = 0.25
 _THUMBNAIL_SIZE = (320, 240)
-_MAX_INTERVAL_SAMPLES = 45
+_MAX_INTERVAL_SAMPLES = 240
 _MAX_SCENE_SAMPLES = 15
 _MAX_ANALYSIS_FRAMES = 1_000_000
+ANALYSIS_VERSION = "dense-quarter-second-v1"
+DECODE_CONFIG = {
+    "sample_interval_seconds": _SAMPLE_INTERVAL_SECONDS,
+    "scene_boundary_threshold": _SCENE_BOUNDARY_THRESHOLD,
+    "thumbnail_size": list(_THUMBNAIL_SIZE),
+    "max_interval_samples": _MAX_INTERVAL_SAMPLES,
+    "max_scene_samples": _MAX_SCENE_SAMPLES,
+}
 _SHEET_COLUMNS = 3
 _CELL_PADDING = 10
 _LABEL_HEIGHT = 28
 SEMANTIC_FIELDS = (
-    "动作顺序",
-    "朝向变化",
-    "景别与机位",
-    "运镜方式",
-    "剪辑节奏",
-    "建议分镜",
-    "应避免的动作",
+    "动作时间轴",
+    "身体朝向",
+    "转身方向与角度",
+    "左右手动作",
+    "手提物状态与换手",
+    "步伐",
+    "头部与视线",
+    "摆臂",
+    "衣服整理",
+    "插兜",
+    "机位高度",
+    "景别",
+    "构图",
+    "运镜",
+    "镜头连续性与真实切镜",
+    "未知与冲突",
 )
 _SEMANTIC_INSTRUCTION = (
-    "仅根据联系表可见证据分析参考视频；逐个视频记录动作顺序、朝向变化、景别与机位、"
-    "运镜方式、剪辑节奏、建议分镜和应避免的动作。看不清或无法判断的内容明确标为未知，"
-    "不得补造画外信息。多个视频出现冲突时分别记录，不要擅自拼接。"
+    "仅根据本地生成的高密度联系表证据分析参考视频；默认逐个视频以不超过 0.25 秒的时间间隔"
+    "填写完整动作时间轴，逐项记录身体朝向、转身方向与角度、左右手、手提物与换手、步伐、头部与视线、"
+    "摆臂、衣服整理、插兜、机位高度、景别、构图、运镜以及真实切镜。看不清或无法判断的内容明确标为未知，"
+    "不得补造画外信息；关键动作不得改写为应避免的动作。参考是连续镜头时必须保持连续镜头。"
+    "多个视频出现冲突时分别记录，不要擅自拼接。"
 )
 
 
@@ -126,6 +146,8 @@ def extract_analysis_manifest(
     video_paths: Iterable[Path],
     run_dir: Path,
     decoder_factory: Callable[[Path], object] | None = None,
+    *,
+    cache: object | None = None,
 ) -> AnalysisManifest:
     """Read local MP4/MOV files and create deterministic timestamped contact sheets.
 
@@ -154,6 +176,16 @@ def extract_analysis_manifest(
                 )
             )
             continue
+        cached = _cache_lookup(cache, source)
+        if cached is not None:
+            try:
+                record, sheet_bytes = _cached_metadata(cached, source, output_dir, index)
+            except (OSError, TypeError, ValueError, KeyError):
+                record = None
+            if record is not None:
+                metadata.append(record)
+                rendered.append((Path(record.contact_sheet.name), sheet_bytes, (source,)))
+                continue
         try:
             _validate_output_directory(output_dir, [source])
             record, sheet_bytes = _analyze_video(source, index, factory, output_dir)
@@ -173,7 +205,66 @@ def extract_analysis_manifest(
 
     if rendered:
         _publish_contact_sheets(output_dir, rendered)
+    for record in metadata:
+        if record.status == "success":
+            _cache_store(cache, record)
     return AnalysisManifest(videos=metadata)
+
+
+def _cache_lookup(cache: object | None, source: Path) -> dict[str, object] | None:
+    loader = getattr(cache, "load", None)
+    if not callable(loader):
+        return None
+    try:
+        lookup = loader(source, ANALYSIS_VERSION, DECODE_CONFIG)
+    except Exception:
+        return None
+    if getattr(lookup, "hit", False) is not True:
+        return None
+    record = getattr(lookup, "record", None)
+    return dict(record) if isinstance(record, dict) else None
+
+
+def _cached_metadata(
+    cached: dict[str, object], source: Path, output_dir: Path, index: int
+) -> tuple[VideoMetadata, bytes]:
+    required = {
+        "sha256", "backend_name", "frame_count", "fps", "width", "height",
+        "duration_seconds", "sample_timestamps", "scene_boundaries", "contact_sheet",
+    }
+    if not required <= set(cached) or cached.get("status") != "success":
+        raise ValueError("incomplete video analysis cache record")
+    cached_sheet = Path(str(cached["contact_sheet"]))
+    digest = str(cached["sha256"])
+    safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", source.stem).strip("_")[:48] or "video"
+    sheet_path = output_dir / f"{index:02d}-{safe_stem}-{digest[:12]}.png"
+    sheet_bytes = cached_sheet.read_bytes()
+    record = VideoMetadata(
+        path=source,
+        status="success",
+        sha256=digest,
+        backend_name=str(cached["backend_name"]),
+        frame_count=int(cached["frame_count"]),
+        fps=float(cached["fps"]),
+        width=int(cached["width"]),
+        height=int(cached["height"]),
+        duration_seconds=float(cached["duration_seconds"]),
+        sample_timestamps=[float(item) for item in cached["sample_timestamps"]],
+        scene_boundaries=[float(item) for item in cached["scene_boundaries"]],
+        contact_sheet=sheet_path,
+    )
+    return record, sheet_bytes
+
+
+def _cache_store(cache: object | None, record: VideoMetadata) -> None:
+    store = getattr(cache, "store", None)
+    if not callable(store):
+        return
+    try:
+        store(record, ANALYSIS_VERSION, DECODE_CONFIG)
+    except Exception:
+        # A cache write must never invalidate a completed local analysis.
+        return
 
 
 def _analyze_video(
@@ -443,10 +534,10 @@ def _decode_samples(
     height: int,
     path: Path,
 ) -> tuple[list[tuple[float, object]], list[float]]:
-    """Stream frames, retaining at most 45 interval anchors and 15 scene cuts.
+    """Stream frames, retaining at most 240 quarter-second anchors and 15 scene cuts.
 
-    One-second anchors take priority. For videos longer than the interval budget,
-    anchors are spread deterministically across whole-second positions. Scene
+    Quarter-second anchors take priority. For videos longer than the interval budget,
+    anchors are spread deterministically across the clip. Scene
     candidates are grouped by the 250 ms de-duplication window while
     streaming, then fill up to 15 remaining slots by highest histogram
     difference, breaking ties in favor of earlier frames. Every retained image
@@ -515,24 +606,31 @@ def _decode_samples(
         frame_index: [timestamp, thumbnail, {"interval"}]
         for frame_index, (timestamp, thumbnail) in interval_samples.items()
     }
-    for _, frame_index, timestamp, thumbnail in scene_samples:
+    interval_timestamps = [sample[0] for sample in interval_samples.values()]
+    accepted_scene_timestamps: list[float] = []
+    for _, frame_index, timestamp, thumbnail in sorted(scene_samples, key=lambda item: item[2]):
         if frame_index in selected_by_frame:
             selected_by_frame[frame_index][2].add("scene_boundary")
             continue
+        if any(
+            abs(timestamp - anchor) < _MIN_SAMPLE_GAP_SECONDS
+            for anchor in interval_timestamps
+        ) or any(
+            abs(timestamp - prior) < _MIN_SAMPLE_GAP_SECONDS
+            for prior in accepted_scene_timestamps
+        ):
+            # The nearby interval anchor remains the evidence for this moment;
+            # scene detection must not evict or crowd out the anchor.
+            continue
         selected_by_frame[frame_index] = [timestamp, thumbnail, {"scene_boundary"}]
+        accepted_scene_timestamps.append(timestamp)
 
     ordered = sorted(selected_by_frame.values(), key=lambda item: item[0])
-    selected: list[list[object]] = []
-    for timestamp, thumbnail, reasons in ordered:
-        if selected and timestamp - selected[-1][0] < _MIN_SAMPLE_GAP_SECONDS:
-            if "interval" in reasons and "interval" not in selected[-1][2]:
-                selected[-1][0] = timestamp
-                selected[-1][1] = thumbnail
-            selected[-1][2].update(reasons)
-            continue
-        selected.append([timestamp, thumbnail, set(reasons)])
-
-    samples = [(timestamp, thumbnail) for timestamp, thumbnail, _ in selected]
+    # Interval anchors are the evidence contract, not duplicate scene detections.
+    # Coalescing neighboring frames here can discard an anchor and double the next
+    # gap (for example, alternating 7/8-frame steps at 30 fps). Duplicate frames
+    # were already combined by selected_by_frame above, so retain every timestamp.
+    samples = [(timestamp, thumbnail) for timestamp, thumbnail, _ in ordered]
     boundaries = sorted(
         timestamp for _, _, timestamp, _ in scene_samples
     )
@@ -541,19 +639,22 @@ def _decode_samples(
 
 def _interval_sample_indices(frame_count: int, fps: float) -> set[int]:
     duration = frame_count / fps
-    interval_count = max(1, math.ceil(duration))
+    interval_count = max(1, math.ceil(duration / _SAMPLE_INTERVAL_SECONDS))
     if interval_count <= _MAX_INTERVAL_SAMPLES:
-        seconds = range(interval_count)
+        slots = range(interval_count)
     else:
         last_slot = _MAX_INTERVAL_SAMPLES - 1
-        last_second = interval_count - 1
-        seconds = (
-            (slot * last_second + last_slot // 2) // last_slot
+        last_interval = interval_count - 1
+        slots = (
+            (slot * last_interval + last_slot // 2) // last_slot
             for slot in range(_MAX_INTERVAL_SAMPLES)
         )
     return {
-        min(frame_count - 1, int(round(second * fps)))
-        for second in seconds
+        min(
+            frame_count - 1,
+            int(round(slot * _SAMPLE_INTERVAL_SECONDS * fps)),
+        )
+        for slot in slots
     }
 
 

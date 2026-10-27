@@ -21,7 +21,6 @@ from kling_workflow.client import (
     KlingError,
     NetworkUnknownOutcome,
 )
-from kling_workflow.auth import encode_token
 
 
 _MISSING = object()
@@ -44,7 +43,7 @@ def task_data(task_id="task-1", status="submitted", external_id="run-1"):
     }
 
 
-def client_for(handler, token_provider=lambda: "jwt-test"):
+def client_for(handler, api_key_provider=lambda: "jwt-test"):
     requests: list[httpx.Request] = []
 
     def record(request: httpx.Request) -> httpx.Response:
@@ -55,7 +54,7 @@ def client_for(handler, token_provider=lambda: "jwt-test"):
     download_transport = httpx.MockTransport(record)
     client = KlingClient(
         BASE_URL,
-        token_provider=token_provider,
+        api_key_provider=api_key_provider,
         api_transport=api_transport,
         download_transport=download_transport,
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -134,7 +133,7 @@ def test_client_owns_separate_clients_and_only_accepts_low_level_transports(tmp_
 
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "fresh-jwt",
+        api_key_provider=lambda: "fresh-jwt",
         api_transport=httpx.MockTransport(api_handler),
         download_transport=httpx.MockTransport(download_handler),
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -170,7 +169,7 @@ def test_configured_httpx_client_is_not_an_accepted_transport(dependency):
         with pytest.raises(KlingError, match="低层 HTTP transport"):
             KlingClient(
                 BASE_URL,
-                token_provider=lambda: "fresh-jwt",
+                api_key_provider=lambda: "fresh-jwt",
                 **{dependency: configured},
             )
     finally:
@@ -212,7 +211,7 @@ def test_connection_check_is_one_read_only_get_with_fixed_route_and_timeout():
         lambda request: httpx.Response(200, json=envelope([]), request=request)
     )
     tokens = iter(("jwt-1",))
-    client._token_provider = lambda: next(tokens)
+    client._api_key_provider = lambda: next(tokens)
 
     result = client.check_connection()
 
@@ -372,6 +371,7 @@ def test_create_video_posts_payload_once_and_parses_safe_task_fields():
                             "id": "video-output-1",
                             "url": "https://cdn.example/video.mp4?signature=private-query",
                             "duration": "10",
+                            "watermark_info": {"enabled": False},
                         }
                     ]
                 },
@@ -395,6 +395,7 @@ def test_query_parses_legacy_schema_and_hides_signed_video_url_from_repr(
         result = client.query_video(task_id="video-task-1")
         assert result.video_id == "video-output-1"
         assert result.download_url.endswith("signature=private-query")
+        assert result.watermark_enabled is False
         assert "private-query" not in repr(result)
         assert result.final_balance_deduction == {"quota": "2", "list_price": "4"}
 
@@ -462,7 +463,7 @@ def test_client_rejects_region_override():
     with pytest.raises(KlingError):
         KlingClient(
             "https://api-singapore.klingai.com",
-            token_provider=lambda: "jwt-test",
+            api_key_provider=lambda: "jwt-test",
             api_transport=httpx.MockTransport(lambda request: httpx.Response(200)),
             download_transport=httpx.MockTransport(lambda request: httpx.Response(200)),
         )
@@ -480,7 +481,7 @@ def test_failed_create_is_not_retried_and_error_redacts_token_image_and_download
     )
     client, http, requests = client_for(
         lambda request: httpx.Response(200, json=response_body, request=request),
-        token_provider=lambda: token,
+        api_key_provider=lambda: token,
     )
 
     with pytest.raises(KlingError) as caught:
@@ -503,7 +504,7 @@ def test_post_transport_timeout_is_reported_as_unknown_outcome_without_retry():
         calls.append(request)
         raise httpx.ReadTimeout("private-jwt-and-request-body", request=request)
 
-    client, http, requests = client_for(fail, token_provider=lambda: "private-jwt")
+    client, http, requests = client_for(fail, api_key_provider=lambda: "private-jwt")
 
     with pytest.raises(NetworkUnknownOutcome) as caught:
         client.create_video({"external_task_id": "run-once"})
@@ -545,7 +546,7 @@ def test_download_streams_to_exclusive_destination_without_sending_authorization
     http = httpx.Client(transport=httpx.MockTransport(handler))
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "must-not-be-sent",
+        api_key_provider=lambda: "must-not-be-sent",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -578,7 +579,7 @@ def test_download_never_overwrites_existing_destination(tmp_path):
     )
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "jwt",
+        api_key_provider=lambda: "jwt",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -603,7 +604,7 @@ def test_download_failure_does_not_include_signed_query_string(tmp_path):
     )
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "jwt",
+        api_key_provider=lambda: "jwt",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -637,7 +638,7 @@ def test_api_post_never_follows_redirect_even_when_injected_client_does(status):
     http = httpx.Client(
         transport=httpx.MockTransport(handler), follow_redirects=True
     )
-    client = KlingClient(BASE_URL, token_provider=lambda: "fake-jwt", api_transport=http._transport, download_transport=http._transport)
+    client = KlingClient(BASE_URL, api_key_provider=lambda: "fake-jwt", api_transport=http._transport, download_transport=http._transport)
 
     with pytest.raises(KlingError):
         client.create_video({"external_task_id": "redirect-test", "image": "fake-image"})
@@ -660,7 +661,7 @@ def test_api_get_never_follows_redirect_even_when_injected_client_does():
         )
 
     http = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
-    client = KlingClient(BASE_URL, token_provider=lambda: "fake-jwt", api_transport=http._transport, download_transport=http._transport)
+    client = KlingClient(BASE_URL, api_key_provider=lambda: "fake-jwt", api_transport=http._transport, download_transport=http._transport)
 
     with pytest.raises(KlingError):
         client.check_connection()
@@ -686,7 +687,7 @@ def test_download_never_follows_redirect_even_when_injected_client_does(tmp_path
     http = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -728,7 +729,7 @@ def test_download_suppresses_client_default_auth_and_cookies(tmp_path, client_op
     http = httpx.Client(transport=httpx.MockTransport(handler), **client_options)
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "must-not-be-used",
+        api_key_provider=lambda: "must-not-be-used",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -760,7 +761,7 @@ def test_download_never_replays_set_cookie_between_same_host_requests(tmp_path):
 
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=httpx.MockTransport(lambda request: httpx.Response(500, request=request)),
         download_transport=httpx.MockTransport(handler),
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -799,7 +800,7 @@ def test_download_never_replays_cookie_across_hosts_pinned_to_same_ip(tmp_path):
 
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=httpx.MockTransport(lambda request: httpx.Response(500, request=request)),
         download_transport=httpx.MockTransport(handler),
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -854,7 +855,7 @@ def test_download_does_not_replay_set_cookie_from_redirect_or_error_response(
 
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=httpx.MockTransport(lambda request: httpx.Response(500, request=request)),
         download_transport=httpx.MockTransport(handler),
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -894,7 +895,7 @@ def test_httpx_info_and_debug_logs_never_include_signed_download_url(tmp_path, c
     http = httpx.Client(transport=httpx.MockTransport(handler))
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -927,7 +928,7 @@ def test_post_missing_or_illegal_code_is_unknown_outcome_and_not_retried(code):
         return httpx.Response(200, json=response, request=request)
 
     http = httpx.Client(transport=httpx.MockTransport(handler))
-    client = KlingClient(BASE_URL, token_provider=lambda: "fake-jwt", api_transport=http._transport, download_transport=http._transport)
+    client = KlingClient(BASE_URL, api_key_provider=lambda: "fake-jwt", api_transport=http._transport, download_transport=http._transport)
 
     with pytest.raises(NetworkUnknownOutcome):
         client.create_video({"external_task_id": "run-1"})
@@ -944,7 +945,7 @@ def test_post_nonzero_integer_code_is_a_determinate_api_error():
             )
         )
     )
-    client = KlingClient(BASE_URL, token_provider=lambda: "fake-jwt", api_transport=http._transport, download_transport=http._transport)
+    client = KlingClient(BASE_URL, api_key_provider=lambda: "fake-jwt", api_transport=http._transport, download_transport=http._transport)
 
     with pytest.raises(KlingError) as caught:
         client.create_video({"external_task_id": "run-1"})
@@ -954,27 +955,25 @@ def test_post_nonzero_integer_code_is_a_determinate_api_error():
     http.close()
 
 
-def test_response_text_redacts_access_key_jwt_image_and_signed_urls_everywhere():
-    access_key = "review-private-ak"
-    secret_key = "review-private-sk"
-    token = encode_token(access_key, secret_key, now=1_800_000_000)
+def test_response_text_redacts_api_key_image_and_signed_urls_everywhere():
+    api_key = "review-private-api-key"
     image = base64.b64encode(b"review-private-image-payload" * 8).decode("ascii")
     signed_url = "https://cdn.example.org/private.mp4?signature=review-private-signature"
-    message = f"AK={access_key} image={image} url={signed_url} token={token}"
+    message = f"key={api_key} image={image} url={signed_url} Bearer {api_key}"
     data = task_data("safe-task", "submitted", "safe-external")
     data["task_status_msg"] = message
-    body = envelope(data, message=message, request_id=f"request-{access_key}")
+    body = envelope(data, message=message, request_id=f"request-{api_key}")
     http = httpx.Client(
         transport=httpx.MockTransport(
             lambda request: httpx.Response(200, json=body, request=request)
         )
     )
-    client = KlingClient(BASE_URL, token_provider=lambda: token, api_transport=http._transport, download_transport=http._transport)
+    client = KlingClient(BASE_URL, api_key_provider=lambda: api_key, api_transport=http._transport, download_transport=http._transport)
 
     result = client.create_video({"external_task_id": "safe-external", "image": image})
     rendered = repr(result) + str(result) + result.message + (result.request_id or "")
 
-    for secret in (access_key, secret_key, image, "review-private-signature", token):
+    for secret in (api_key, image, "review-private-signature"):
         assert secret not in rendered
     assert "https://cdn.example.org/private.mp4?" not in rendered
     http.close()
@@ -1002,7 +1001,7 @@ def test_download_rejects_private_reserved_and_malformed_urls_before_transport(t
     )
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda _host: ["127.0.0.1"],
@@ -1024,7 +1023,7 @@ def test_download_rejects_hostname_resolving_to_private_address(tmp_path):
     )
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda _host: ["10.2.3.4"],
@@ -1060,7 +1059,7 @@ def test_post_response_requires_string_task_identifiers(task_id):
             lambda request: httpx.Response(200, json=response, request=request)
         )
     )
-    client = KlingClient(BASE_URL, token_provider=lambda: "fake-jwt", api_transport=http._transport, download_transport=http._transport)
+    client = KlingClient(BASE_URL, api_key_provider=lambda: "fake-jwt", api_transport=http._transport, download_transport=http._transport)
 
     with pytest.raises(NetworkUnknownOutcome):
         client.create_video({"external_task_id": "run-1"})
@@ -1076,7 +1075,7 @@ def test_post_response_requires_string_external_task_identifier(external_id):
             lambda request: httpx.Response(200, json=response, request=request)
         )
     )
-    client = KlingClient(BASE_URL, token_provider=lambda: "fake-jwt", api_transport=http._transport, download_transport=http._transport)
+    client = KlingClient(BASE_URL, api_key_provider=lambda: "fake-jwt", api_transport=http._transport, download_transport=http._transport)
 
     with pytest.raises(NetworkUnknownOutcome):
         client.create_video({"external_task_id": "run-1"})
@@ -1097,7 +1096,7 @@ def test_download_requires_explicit_allowed_root_and_rejects_outside_destination
     )
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda host: resolved_hosts.append(host) or ["93.184.216.34"],
@@ -1125,7 +1124,7 @@ def test_download_preexisting_target_has_specific_safe_collision_type(tmp_path):
     )
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda host: resolved_hosts.append(host) or ["93.184.216.34"],
@@ -1152,7 +1151,7 @@ def test_download_publish_race_has_specific_collision_type(tmp_path, monkeypatch
     )
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -1183,7 +1182,7 @@ def test_download_without_allowed_root_is_rejected_without_transport(tmp_path):
     )
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -1205,7 +1204,7 @@ def test_download_rejects_reserved_hostname_before_transport(tmp_path):
     )
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -1249,7 +1248,7 @@ def test_download_rejects_reparse_output_directory_before_transport(tmp_path, mo
     )
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -1281,7 +1280,7 @@ def test_download_rejects_real_symlink_parent_when_platform_allows_it(tmp_path):
     )
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -1308,7 +1307,7 @@ def test_download_rejects_empty_or_over_limit_body_without_publishing(tmp_path, 
     )
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -1344,7 +1343,7 @@ def test_download_enforces_actual_stream_limit_without_content_length(tmp_path):
     )
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -1384,7 +1383,7 @@ def test_download_rejects_declared_oversize_before_reading_body(tmp_path):
     )
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=http._transport,
         download_transport=http._transport,
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -1461,7 +1460,7 @@ def test_download_binds_checked_ipv4_or_ipv6_to_connection_and_preserves_tls_hos
 
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=httpx.MockTransport(lambda request: httpx.Response(500, request=request)),
         download_transport=transport,
         host_resolver=resolver,
@@ -1483,7 +1482,7 @@ def test_pinned_download_pool_does_not_reuse_tls_connection_for_another_host(tmp
     transport = _transport_with_memory_backend(backend)
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=httpx.MockTransport(lambda request: httpx.Response(500, request=request)),
         download_transport=transport,
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -1524,7 +1523,7 @@ def test_real_httpcore_logs_are_context_redacted_and_outside_logs_unchanged(
     transport = _transport_with_memory_backend(backend)
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=httpx.MockTransport(lambda request: httpx.Response(500, request=request)),
         download_transport=transport,
         host_resolver=lambda _host: ["93.184.216.34"],
@@ -1566,7 +1565,7 @@ def test_request_log_redaction_does_not_change_concurrent_unrelated_thread(caplo
     transport = httpx.MockTransport(handler)
     client = KlingClient(
         BASE_URL,
-        token_provider=lambda: "unused",
+        api_key_provider=lambda: "unused",
         api_transport=httpx.MockTransport(lambda request: httpx.Response(500, request=request)),
         download_transport=transport,
         host_resolver=lambda _host: ["93.184.216.34"],

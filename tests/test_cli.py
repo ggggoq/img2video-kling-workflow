@@ -28,7 +28,7 @@ class FakeRecord:
 
 class FakeStore:
     def __init__(self, status=None):
-        self.status_value = status or {"access-key": "PRESENT", "secret-key": "ABSENT"}
+        self.status_value = status or {"api-key": "PRESENT"}
         self.status_calls = 0
         self.set_calls = 0
         self.read_calls = 0
@@ -42,7 +42,7 @@ class FakeStore:
 
     def read(self):
         self.read_calls += 1
-        return "fake-ak", "fake-sk"
+        return "fake-api-key"
 
 
 class FakeClient:
@@ -76,8 +76,9 @@ class FakeWorkflow:
         self.calls: list[tuple[str, tuple, dict]] = []
         self.record = FakeRecord(run_dir)
 
-    def prepare(self, sku):
-        self.calls.append(("prepare", (sku,), {}))
+    def prepare(self, sku, from_version=None):
+        kwargs = {"from_version": from_version} if from_version else {}
+        self.calls.append(("prepare", (sku,), kwargs))
         return self.run_dir
 
     def save_prompt(self, run_dir, analysis, shots):
@@ -92,6 +93,18 @@ class FakeWorkflow:
         self.calls.append(("resume", (sku,), {}))
         return self.record
 
+    def approve(self, sku, version):
+        self.calls.append(("approve", (sku, version), {}))
+        return {"ok": True, "sku": sku, "version": version, "approval_decision": "审核通过"}
+
+    def register_external_task(self, **kwargs):
+        self.calls.append(("register_external_task", (), kwargs))
+        return self.record
+
+    def complete_external_task(self, **kwargs):
+        self.calls.append(("complete_external_task", (), kwargs))
+        return self.record
+
 
 @pytest.fixture
 def cli_env(tmp_path, monkeypatch):
@@ -103,7 +116,7 @@ def cli_env(tmp_path, monkeypatch):
     store = FakeStore()
     client = FakeClient()
     workflow = FakeWorkflow(run_dir)
-    built = {"stores": 0, "clients": 0, "workflows": 0, "offline_workflows": 0}
+    built = {"stores": 0, "clients": 0, "workflows": 0, "offline_workflows": 0, "local_validation_workflows": 0}
 
     def make_store():
         built["stores"] += 1
@@ -113,10 +126,12 @@ def cli_env(tmp_path, monkeypatch):
         built["clients"] += 1
         return client
 
-    def make_workflow(_root, _store=None, _client=None, *, online=False):
+    def make_workflow(_root, _store=None, _client=None, *, online=False, local_validation=False, processing_log=None):
         built["workflows"] += 1
         if not online:
             built["offline_workflows"] += 1
+        if local_validation:
+            built["local_validation_workflows"] += 1
         return workflow
 
     monkeypatch.setattr(cli, "_project_root", lambda: root)
@@ -147,6 +162,262 @@ def test_cli_success_writes_one_compact_utf8_json_line(cli_env, capsys):
     }
 
 
+def test_classify_sku_command_returns_only_current_folder_roles_and_scene_media_type(cli_env, capsys):
+    cli, root, *_rest = cli_env
+    current = root / "01_素材库" / "KF1"
+    current.mkdir(parents=True)
+    (current / "KF1_正面.jpg").write_bytes(b"front")
+    (current / "店铺场景.png").write_bytes(b"scene")
+    (current / "动作.mp4").write_bytes(b"action")
+    (current / "说明.txt").write_text("notes", encoding="utf-8")
+    other = root / "01_素材库" / "KF2"
+    other.mkdir()
+    (other / "KF2_面料.jpg").write_bytes(b"other")
+
+    result = cli.main(["classify-sku", "--sku", "KF1"])
+    captured = capsys.readouterr()
+
+    assert result == 0
+    payload = json.loads(captured.out)
+    classifications = payload["classifications"]
+    assert classifications["garment_front"] == ["KF1_正面.jpg"]
+    assert classifications["action_reference"] == ["动作.mp4"]
+    assert classifications["scene_reference"] == [
+        {"name": "店铺场景.png", "media_type": "image"}
+    ]
+    assert classifications["unrelated"] == ["说明.txt"]
+    assert classifications["fabric_reference"] == []
+
+
+def test_each_cli_invocation_writes_started_and_finished_processing_log(cli_env, capsys):
+    result = invoke(cli_env, ["prepare", "--sku", "KF1"])
+    capsys.readouterr()
+
+    assert result == 0
+    log_files = list((cli_env[1] / "06_处理日志").glob("*.jsonl"))
+    assert len(log_files) == 1
+    entries = [json.loads(line) for line in log_files[0].read_text(encoding="utf-8").splitlines()]
+    assert entries[0]["command"] == "prepare"
+    assert entries[0]["sku"] == "KF1"
+    assert entries[0]["network_mode"] == "offline"
+    assert entries[0]["paid_authorization_present"] is False
+    assert entries[0]["paid_creation_status"] == "not_applicable"
+    assert entries[0]["started_at_utc"].endswith("Z")
+    assert entries[1]["event"] == "finished"
+    assert entries[1]["status"] == "success"
+    assert entries[1]["exit_code"] == 0
+    assert entries[1]["paid_creation_status"] == "not_applicable"
+    assert entries[1]["finished_at_utc"].endswith("Z")
+
+
+def test_paid_gate_refusal_is_logged_without_prompt_sha_or_secrets(cli_env, capsys):
+    poison_sha = "b" * 64
+    result = invoke(
+        cli_env,
+        ["generate", "--sku", "KF1", "--prompt-sha", poison_sha],
+    )
+    capsys.readouterr()
+
+    assert result == 2
+    log_files = list((cli_env[1] / "06_处理日志").glob("*.jsonl"))
+    assert len(log_files) == 1
+    log_text = log_files[0].read_text(encoding="utf-8")
+    entries = [json.loads(line) for line in log_text.splitlines()]
+    assert entries[0]["paid_authorization_present"] is False
+    assert entries[0]["paid_creation_status"] == "not_observed"
+    assert entries[-1]["status"] == "refused"
+    assert entries[-1]["exit_code"] == 2
+    assert entries[-1]["paid_creation_status"] == "not_observed"
+    assert poison_sha not in log_text
+    assert "prompt-sha" not in log_text
+
+
+def test_unknown_command_is_redacted_in_processing_log(cli_env, capsys):
+    secret_like_command = "private-secret-command"
+    result = invoke(cli_env, [secret_like_command])
+    capsys.readouterr()
+
+    assert result == 2
+    log_files = list((cli_env[1] / "06_处理日志").glob("*.jsonl"))
+    assert len(log_files) == 1
+    log_text = log_files[0].read_text(encoding="utf-8")
+    assert secret_like_command not in log_text
+    assert json.loads(log_text.splitlines()[0])["command"] == "unknown"
+
+
+def test_unsafe_processing_log_directory_blocks_workflow_before_dispatch(cli_env, capsys):
+    log_path = cli_env[1] / "06_处理日志"
+    log_path.write_text("not a directory", encoding="utf-8")
+
+    result = invoke(cli_env, ["prepare", "--sku", "KF1"])
+    captured = capsys.readouterr()
+
+    assert result == 2
+    assert captured.err == "无法安全写入处理日志，操作未执行\n"
+    assert cli_env[5].calls == []
+
+
+def test_repeated_invocations_create_distinct_processing_logs_without_overwrite(cli_env, capsys):
+    assert invoke(cli_env, ["prepare", "--sku", "KF1"]) == 0
+    capsys.readouterr()
+    assert invoke(cli_env, ["prepare", "--sku", "KF1"]) == 0
+    capsys.readouterr()
+
+    log_files = list((cli_env[1] / "06_处理日志").glob("*.jsonl"))
+    assert len(log_files) == 2
+    assert len({path.name for path in log_files}) == 2
+    assert all(len(path.read_text(encoding="utf-8").splitlines()) == 2 for path in log_files)
+
+
+def test_finish_log_failure_reports_possible_execution_and_forbids_retry(
+    cli_env, monkeypatch, capsys
+):
+    cli = cli_env[0]
+
+    class FinishFails:
+        def finish(self, **_kwargs):
+            raise cli.ProcessingLogError("simulated finish failure")
+
+    monkeypatch.setattr(cli, "_start_processing_log", lambda *_args, **_kwargs: FinishFails())
+
+    result = invoke(cli_env, ["prepare", "--sku", "KF1"])
+    captured = capsys.readouterr()
+
+    assert result == 2
+    assert captured.err == "处理可能已经执行，但结束日志写入失败；请核对本地任务记录，禁止自动重试\n"
+    assert cli_env[5].calls == [("prepare", ("KF1",), {})]
+
+
+def test_prepare_cli_accepts_explicit_modification_source_version(cli_env, capsys):
+    result = invoke(cli_env, ["prepare", "--sku", "KF1", "--from", "v001"])
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert json.loads(captured.out) == {"ok": True, "run_dir": str(cli_env[2])}
+    assert cli_env[5].calls == [("prepare", ("KF1",), {"from_version": "v001"})]
+
+
+def test_suggest_names_cli_is_local_and_returns_copyable_per_file_lines(cli_env, tmp_path, capsys):
+    cli, root, _run_dir, store, client, _workflow, built = cli_env
+    source = tmp_path / "YF95452332"
+    source.mkdir()
+    (source / "YF95452332_主参考图_01.png").write_bytes(b"main")
+    (source / "YF95452332_动作参考_01.png").write_bytes(b"static ref")
+    roles = {
+        "YF95452332_主参考图_01.png": "主参考图",
+        "YF95452332_动作参考_01.png": "场景参考",
+    }
+
+    result = cli.main(
+        ["suggest-names", "--source", str(source), "--roles-json", json.dumps(roles, ensure_ascii=False)]
+    )
+    captured = capsys.readouterr()
+
+    assert result == 0
+    value = json.loads(captured.out)
+    assert value["sku"] == "YF95452332"
+    assert value["total"] == 2
+    assert value["identified"] == 2
+    assert value["pending"] == 0
+    assert value["copyable_names"] == [
+        "YF95452332_主参考图_01.png -> YF95452332_主参考图_01.png",
+        "YF95452332_动作参考_01.png -> YF95452332_场景参考_01.png",
+    ]
+    assert built["stores"] == 0 and built["clients"] == 0 and store.read_calls == 0
+
+
+def test_import_and_prepare_cli_passes_role_assignments_without_creating_client(cli_env, monkeypatch, tmp_path, capsys):
+    cli, _root, _run_dir, store, client, _workflow, built = cli_env
+    source = tmp_path / "source"
+    source.mkdir()
+    roles = {"front.jpg": "主参考图", "motion.mp4": "动作参考视频"}
+    observed = {}
+
+    def fake_import(source_folder, sku, workflow, *, role_assignments=None):
+        observed.update(
+            source=source_folder,
+            sku=sku,
+            workflow=workflow,
+            role_assignments=role_assignments,
+        )
+        return {"ok": True, "sku": sku, "version": "v001"}
+
+    monkeypatch.setattr(cli, "import_and_prepare", fake_import)
+    result = cli.main(
+        [
+            "import-and-prepare",
+            "--source", str(source),
+            "--sku", "YF95452332",
+            "--roles-json", json.dumps(roles, ensure_ascii=False),
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert json.loads(captured.out) == {"ok": True, "sku": "YF95452332", "version": "v001"}
+    assert observed["source"] == source
+    assert observed["sku"] == "YF95452332"
+    assert observed["role_assignments"] == roles
+    assert built["stores"] == 0 and built["clients"] == 0 and store.read_calls == 0
+
+
+def test_external_task_cli_requires_current_confirmation_and_uses_offline_workflow(cli_env, capsys):
+    result = invoke(
+        cli_env,
+        [
+            "register-external-task", "--sku", "KF1", "--version", "v001",
+            "--prompt-sha", "a" * 64, "--task-id", "mcp-task-1",
+            "--external-task-id", "mcp-external-1", "--provider", "mcp",
+            "--confirm-paid-request",
+        ],
+    )
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert json.loads(captured.out) == {
+        "ok": True, "run_dir": str(cli_env[2]), "status": "等待用户确认"
+    }
+    assert cli_env[5].calls == [
+        (
+            "register_external_task", (), {
+                "sku": "KF1", "version": "v001", "prompt_sha256": "a" * 64,
+                "task_id": "mcp-task-1", "external_task_id": "mcp-external-1",
+                "provider": "mcp", "paid_confirmation": True,
+            }
+        )
+    ]
+    assert cli_env[6]["offline_workflows"] == 1
+    assert cli_env[6]["local_validation_workflows"] == 0
+    assert cli_env[6]["stores"] == cli_env[6]["clients"] == 0
+
+
+def test_external_result_cli_uses_local_path_without_credentials_or_client(cli_env, tmp_path, capsys):
+    video = tmp_path / "result.mp4"
+    video.write_bytes(b"offline fixture")
+    result = invoke(
+        cli_env,
+        [
+            "complete-external-task", "--sku", "KF1", "--version", "v001",
+            "--task-id", "mcp-task-1", "--video-path", str(video),
+        ],
+    )
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert json.loads(captured.out)["ok"] is True
+    assert cli_env[5].calls == [
+        (
+            "complete_external_task", (), {
+                "sku": "KF1", "version": "v001", "task_id": "mcp-task-1",
+                "video_path": video,
+            }
+        )
+    ]
+    assert cli_env[6]["offline_workflows"] == 1
+    assert cli_env[6]["local_validation_workflows"] == 1
+    assert cli_env[6]["stores"] == cli_env[6]["clients"] == 0
+
+
 def test_unknown_command_has_one_safe_chinese_error_without_traceback(cli_env, capsys):
     result = invoke(cli_env, ["run", "--secret-key", "DO_NOT_ECHO"])
     captured = capsys.readouterr()
@@ -166,7 +437,7 @@ def test_paid_confirmation_gate_runs_before_store_client_or_workflow(cli_env, ca
 
     assert result == 2
     assert "--confirm-paid-request" in captured.err
-    assert cli_env[6] == {"stores": 0, "clients": 0, "workflows": 0, "offline_workflows": 0}
+    assert cli_env[6] == {"stores": 0, "clients": 0, "workflows": 0, "offline_workflows": 0, "local_validation_workflows": 0}
 
 
 @pytest.mark.parametrize("bad_sha", ["a" * 63, "g" * 64, "A" * 65, "a" * 63 + "!"])
@@ -180,7 +451,7 @@ def test_generate_rejects_non_64_hex_prompt_sha_before_dependencies(cli_env, cap
     assert result == 2
     assert captured.out == ""
     assert captured.err.count("\n") == 1
-    assert cli_env[6] == {"stores": 0, "clients": 0, "workflows": 0, "offline_workflows": 0}
+    assert cli_env[6] == {"stores": 0, "clients": 0, "workflows": 0, "offline_workflows": 0, "local_validation_workflows": 0}
 
 
 def test_generate_requires_paid_confirmation_and_calls_workflow_only_after_gate(cli_env, capsys):
@@ -203,15 +474,15 @@ def test_generate_requires_paid_confirmation_and_calls_workflow_only_after_gate(
     assert cli_env[6]["workflows"] == 1
 
 
-def test_credential_status_has_exactly_two_redacted_values(cli_env, capsys):
+def test_credential_status_has_exactly_one_redacted_api_key_value(cli_env, capsys):
     cli, root, run_dir, store, client, workflow, _built = cli_env
-    store.status_value = {"access-key": "PRESENT", "secret-key": "ABSENT"}
+    store.status_value = {"api-key": "PRESENT"}
 
     result = cli.main(["credential-status"])
     captured = capsys.readouterr()
 
     assert result == 0
-    assert captured.out == '{"access-key":"PRESENT","secret-key":"ABSENT"}\n'
+    assert captured.out == '{"api-key":"PRESENT"}\n'
     assert "fake-ak" not in captured.out + captured.err
     assert "fake-sk" not in captured.out + captured.err
     assert store.status_calls == 1
@@ -352,6 +623,20 @@ def test_resume_dispatches_to_read_only_workflow_entry(cli_env, capsys):
         "status": "等待用户确认",
     }
     assert cli_env[5].calls == [("resume", ("KF1",), {})]
+
+
+def test_approval_cli_requires_explicit_sku_and_version_and_calls_local_approval(cli_env, capsys):
+    result = invoke(cli_env, ["approve", "--sku", "KF1", "--version", "v003"])
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert json.loads(captured.out) == {
+        "ok": True,
+        "sku": "KF1",
+        "version": "v003",
+        "approval_decision": "审核通过",
+    }
+    assert cli_env[5].calls == [("approve", ("KF1", "v003"), {})]
     assert cli_env[4].post_calls == 0
 
 
@@ -376,6 +661,26 @@ def test_save_prompt_reads_only_bounded_json_files_inside_run(cli_env, capsys):
     assert workflow.calls[0][1][1] == {"动作顺序": "正面展示后转向侧面"}
     shot = workflow.calls[0][1][2][0]
     assert (shot.index, shot.duration, shot.prompt) == (1, 2, "模特正面展示")
+
+
+def test_legacy_run_remains_saveable_after_init_creates_empty_materials_root(tmp_path):
+    root = tmp_path / "project"
+    (root / "01_素材库").mkdir(parents=True)
+    run_dir = root / "03生成结果" / "KF1" / "20261023-093000"
+    run_dir.mkdir(parents=True)
+    analysis_path = run_dir / "analysis.json"
+    shots_path = run_dir / "shots.json"
+    analysis_path.write_text('{"动作":"正面转向侧面"}', encoding="utf-8")
+    shots_path.write_text('[{"index":1,"duration":2,"prompt":"展示背面"}]', encoding="utf-8")
+
+    analysis, shots = _cli_module._load_prompt_inputs(
+        root, run_dir, analysis_path, shots_path
+    )
+
+    assert analysis == {"动作": "正面转向侧面"}
+    assert [(shot.index, shot.duration, shot.prompt) for shot in shots] == [
+        (1, 2, "展示背面")
+    ]
 
 
 @pytest.mark.parametrize(
@@ -436,7 +741,7 @@ def test_save_prompt_rejects_file_outside_run_and_size_limit(cli_env, tmp_path, 
 
 def test_init_creates_only_fixed_directories_without_replacing_existing(cli_env, capsys):
     cli, root, _run_dir, _store, _client, _workflow, _built = cli_env
-    existing = root / "01效果参考视频"
+    existing = root / "01_素材库"
     existing.mkdir()
     sentinel = existing / "keep.txt"
     sentinel.write_text("preserve", encoding="utf-8")
@@ -448,7 +753,7 @@ def test_init_creates_only_fixed_directories_without_replacing_existing(cli_env,
     assert captured.err == ""
     assert sentinel.read_text(encoding="utf-8") == "preserve"
     assert sorted(path.name for path in root.iterdir() if path.is_dir()) == [
-        "01效果参考视频", "02款号参考图", "03生成结果", "04系统配置"
+        "01_素材库", "02_待审核", "03_审核通过", "03生成结果", "04_历史版本", "04系统配置", "05_系统配置", "06_处理日志", "成片"
     ]
 
 
@@ -456,7 +761,7 @@ def test_init_refuses_existing_reparse_directory(cli_env, capsys):
     cli, root, _run_dir, _store, _client, _workflow, _built = cli_env
     source = root / "real"
     source.mkdir()
-    link = root / "01效果参考视频"
+    link = root / "01_素材库"
     try:
         link.symlink_to(source, target_is_directory=True)
     except OSError as exc:
@@ -472,7 +777,7 @@ def test_init_refuses_existing_reparse_directory(cli_env, capsys):
 
 def test_init_refuses_reparse_directory_without_creating_a_link(cli_env, monkeypatch, capsys):
     cli, root, _run_dir, _store, _client, _workflow, _built = cli_env
-    marked = root / "01效果参考视频"
+    marked = root / "01_素材库"
     marked.mkdir()
     original = cli._is_reparse
     target_identity = (marked.stat().st_dev, marked.stat().st_ino)
@@ -491,7 +796,7 @@ def test_init_refuses_reparse_directory_without_creating_a_link(cli_env, monkeyp
     assert marked.is_dir()
 
 
-def test_production_client_uses_fixed_beijing_base_and_fresh_jwt_per_request(monkeypatch):
+def test_production_client_uses_fixed_beijing_base_and_fresh_api_key_per_request(monkeypatch):
     import kling_workflow.cli as cli
 
     reads = []
@@ -499,27 +804,19 @@ def test_production_client_uses_fixed_beijing_base_and_fresh_jwt_per_request(mon
     class Store:
         def read(self):
             reads.append(len(reads) + 1)
-            return f"ak-{len(reads)}", f"sk-{len(reads)}"
+            return f"api-key-{len(reads)}"
 
     class BuiltClient:
-        def __init__(self, base_url, *, token_provider):
+        def __init__(self, base_url, *, api_key_provider):
             self.base_url = base_url
-            self.token_provider = token_provider
-
-    issued = []
-
-    def fake_encode(access_key, secret_key):
-        token = f"token-{access_key}-{secret_key}-{len(issued) + 1}"
-        issued.append(token)
-        return token
+            self.api_key_provider = api_key_provider
 
     monkeypatch.setattr(cli, "KlingClient", BuiltClient)
-    monkeypatch.setattr(cli, "encode_token", fake_encode)
     client = cli._make_client(Store())
 
     assert client.base_url == "https://api-beijing.klingai.com"
-    assert client.token_provider() == "token-ak-1-sk-1-1"
-    assert client.token_provider() == "token-ak-2-sk-2-2"
+    assert client.api_key_provider() == "api-key-1"
+    assert client.api_key_provider() == "api-key-2"
     assert reads == [1, 2]
 
 
@@ -534,8 +831,8 @@ def test_production_workflow_injects_real_validator_without_duplicate_report(mon
         def __init__(self, _paths, **kwargs):
             built.update(kwargs)
 
-    def fake_validate(path, *, write_report=True):
-        validation_calls.append((path, write_report))
+    def fake_validate(path, *, expected_aspect_ratio=9 / 16, write_report=True):
+        validation_calls.append((path, expected_aspect_ratio, write_report))
         return expected
 
     monkeypatch.setattr(cli, "Workflow", BuiltWorkflow)
@@ -546,7 +843,7 @@ def test_production_workflow_injects_real_validator_without_duplicate_report(mon
 
     assert callable(built["validator"])
     assert built["validator"](candidate) is expected
-    assert validation_calls == [(candidate, False)]
+    assert validation_calls == [(candidate, 9 / 16, False)]
 
 
 def _make_marked_project(root: Path) -> Path:
@@ -714,9 +1011,9 @@ def crash():
 
 class Store:
     def status(self):
-        return {"access-key": "ABSENT", "secret-key": "ABSENT"}
+        return {"api-key": "ABSENT"}
     def read(self):
-        return "fake-ak", "fake-sk"
+        return "fake-api-key"
 class Client:
     def check_connection(self):
         if point == "method": crash()
@@ -806,7 +1103,7 @@ class BadFinalizer:
 
 class Store:
     def status(self):
-        return {"access-key": "ABSENT", "secret-key": "ABSENT"}
+        return {"api-key": "ABSENT"}
 
 class Client(BadFinalizer):
     def check_connection(self):
@@ -887,7 +1184,7 @@ class Store:
         thread = threading.Thread(target=worker)
         thread.start()
         thread.join()
-        return {"access-key": "ABSENT", "secret-key": "ABSENT"}
+        return {"api-key": "ABSENT"}
 
 cli._make_credential_store = lambda: Store()
 guard_was_installed = []
@@ -913,7 +1210,7 @@ raise SystemExit(
     )
 
     assert completed.returncode == 0
-    assert completed.stdout == '{"access-key":"ABSENT","secret-key":"ABSENT"}\n'
+    assert completed.stdout == '{"api-key":"ABSENT"}\n'
     assert completed.stderr == ""
 
 
@@ -945,7 +1242,7 @@ poison = "POISON_TEXT C:\\private\\x.mp4 AK_PRIVATE JWT_PRIVATE https://host.inv
 
 class Store:
     def read(self):
-        return "fake-ak", "fake-sk"
+        return "fake-api-key"
 
 class Client:
     def __init__(self):
@@ -1064,11 +1361,16 @@ def test_powershell_entrypoints_keep_fixed_commands_and_offline_installer_contra
         assert "JWT" not in text
         assert "Authorization" not in text
         assert "Base64" not in text
-    for command in ("初始化", "分析款号", "检查凭据", "设置凭据", "检查连接", "开始生成", "继续查询"):
+    for command in ("初始化", "建议命名", "导入并分析", "分析款号", "检查凭据", "设置凭据", "检查连接", "开始生成", "审核通过", "继续查询", "登记外部任务", "导入外部结果"):
         assert f"'{command}'" in runner
-    for cli_command in ("init", "prepare", "credential-status", "credential-set", "check-connection", "generate", "resume"):
+    for cli_command in ("init", "suggest-names", "import-and-prepare", "prepare", "credential-status", "credential-set", "check-connection", "generate", "approve", "resume", "register-external-task", "complete-external-task"):
         assert f"'{cli_command}'" in runner
+    assert "SourceFolder" in runner
+    assert "RolesJson" in runner
+    assert "if (-not [string]::IsNullOrWhiteSpace($RolesJson)) { $CliArguments += @('--roles-json', $RolesJson) }" in runner
     assert "save-prompt" not in runner
+    assert "FromVersion" in runner
+    assert "--from" in runner
     assert "PYTHONPATH" not in runner
     assert "PYTHONPATH" not in credentials
     for text in (runner, credentials):
@@ -1147,11 +1449,11 @@ def test_fresh_venv_can_install_local_project_offline(tmp_path_factory):
     assert init_result.returncode == 0, init_result.stderr
     assert json.loads(init_result.stdout) == {
         "ok": True,
-        "directories": [str(clean_root / name) for name in ("01效果参考视频", "02款号参考图", "03生成结果", "04系统配置")],
+        "directories": [str(clean_root / name) for name in ("01_素材库", "02_待审核", "03_审核通过", "04_历史版本", "05_系统配置", "06_处理日志", "成片", "04系统配置")],
     }
-    assert not (venv / "Lib" / "01效果参考视频").exists()
-    assert not (venv / "Lib" / "02款号参考图").exists()
-    assert not (venv / "Lib" / "03生成结果").exists()
+    assert not (venv / "Lib" / "01_素材库").exists()
+    assert not (venv / "Lib" / "02_待审核").exists()
+    assert not (venv / "Lib" / "03_审核通过").exists()
 
     # Invalid cwd with no wrapper environment fails safely without touching site-packages.
     invalid_cwd = scratch / "unmarked"
@@ -1169,11 +1471,12 @@ def test_fresh_venv_can_install_local_project_offline(tmp_path_factory):
     assert failed_init.returncode == 2
     assert failed_init.stdout == ""
     assert "项目目录" in failed_init.stderr
-    assert not (venv / "Lib" / "01效果参考视频").exists()
+    assert not (venv / "Lib" / "01_素材库").exists()
     assert list(invalid_cwd.iterdir()) == []
 
     # Wrapper root allows installed CLI prepare/save-prompt calls from any cwd.
-    run_dir = clean_root / "03生成结果" / "KF1" / "20261026-000000"
+    (clean_root / "01_素材库" / "KF1").mkdir(parents=True)
+    run_dir = clean_root / "04_历史版本" / "KF1" / ".workflow" / "v001"
     run_dir.mkdir(parents=True)
     analysis_path = run_dir / "analysis.json"
     shots_path = run_dir / "shots.json"
@@ -1187,19 +1490,19 @@ import kling_workflow.cli as cli
 root = Path(sys.argv[1]).resolve()
 seen = []
 class Record:
-    run_dir = root / "03生成结果" / "KF1" / "20261026-000000"
+    run_dir = root / "04_历史版本" / "KF1" / ".workflow" / "v001"
     status = "等待用户确认"
 class FakeWorkflow:
     def __init__(self, paths, **kwargs):
         seen.append(paths.root)
     def prepare(self, sku):
-        return root / "03生成结果" / sku / "20261026-000001"
+        return root / "04_历史版本" / sku / ".workflow" / "v002"
     def save_prompt(self, *args):
         return Record()
 cli.Workflow = FakeWorkflow
 assert cli.main(["prepare", "--sku", "KF1"]) == 0
 assert seen[-1] == root
-assert cli.main(["save-prompt", "--run", str(root / "03生成结果" / "KF1" / "20261026-000000"), "--analysis", str(root / "03生成结果" / "KF1" / "20261026-000000" / "analysis.json"), "--shots", str(root / "03生成结果" / "KF1" / "20261026-000000" / "shots.json")]) == 0
+assert cli.main(["save-prompt", "--run", str(root / "04_历史版本" / "KF1" / ".workflow" / "v001"), "--analysis", str(root / "04_历史版本" / "KF1" / ".workflow" / "v001" / "analysis.json"), "--shots", str(root / "04_历史版本" / "KF1" / ".workflow" / "v001" / "shots.json")]) == 0
 assert seen[-1] == root
 '''
     probe_env = dict(clean_env)

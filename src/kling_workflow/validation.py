@@ -16,7 +16,6 @@ import numpy as np
 
 
 _REPORT_NAME = "视频校验.json"
-_MAX_DURATION_SECONDS = 10.25
 _FRAME_POSITION_TOLERANCE = 0.25
 _BACKEND_NAME = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 _REPARSE_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
@@ -46,6 +45,7 @@ def validate_video(
     *,
     decoder: Callable[[Path], object] | None = None,
     write_report: bool = True,
+    expected_aspect_ratio: float = 9 / 16,
 ) -> VideoValidation:
     """Decode representative frames and bind the report to one unchanged local MP4."""
     errors: list[str] = []
@@ -58,6 +58,13 @@ def validate_video(
     report_allowed = False
     capture: object | None = None
     identity_before: tuple[int, int, int, int] | None = None
+    if (
+        not isinstance(expected_aspect_ratio, (int, float))
+        or isinstance(expected_aspect_ratio, bool)
+        or not math.isfinite(float(expected_aspect_ratio))
+        or expected_aspect_ratio <= 0
+    ):
+        expected_aspect_ratio = 9 / 16
 
     try:
         video_path = Path(path)
@@ -114,10 +121,16 @@ def validate_video(
                             duration = frame_count / fps
                             if not math.isfinite(duration) or duration <= 0:
                                 errors.append("视频帧数、帧率、时长和宽高必须大于 0")
-                            elif duration > _MAX_DURATION_SECONDS:
-                                errors.append("视频时长不能超过 10.25 秒")
-                            if abs(width * 16 - height * 9) * 100 > height * 9:
-                                errors.append("视频画幅必须接近 9:16（误差不超过 1%）")
+                            actual_ratio = width / height
+                            if abs(actual_ratio - expected_aspect_ratio) / expected_aspect_ratio > 0.01:
+                                ratio_label = (
+                                    "9:16"
+                                    if abs(expected_aspect_ratio - 9 / 16) <= 1e-9
+                                    else f"{expected_aspect_ratio:.4f}:1"
+                                )
+                                errors.append(
+                                    f"视频画幅必须与主参考图一致（目标比例 {ratio_label}，误差不超过 1%）"
+                                )
 
                         if (
                             frame_count is not None
@@ -127,8 +140,7 @@ def validate_video(
                             and duration is not None
                             and math.isfinite(duration)
                             and duration > 0
-                            and duration <= _MAX_DURATION_SECONDS
-                            and abs(width * 16 - height * 9) * 100 <= height * 9
+                            and abs(width / height - expected_aspect_ratio) / expected_aspect_ratio <= 0.01
                             and backend is not None
                         ):
                             for label, index in _target_frames(frame_count):

@@ -226,22 +226,13 @@ def test_validate_rejects_nonpositive_metadata(video_file, kwargs):
     assert capture.released is True
 
 
-def test_validate_accepts_exact_10_25_second_boundary(video_file):
-    capture = FakeCapture(frame_count=41, fps=4.0)
+def test_validate_accepts_durations_beyond_previous_ten_second_cap(video_file):
+    capture = FakeCapture(frame_count=48, fps=4.0)
 
     result = validate_video(video_file, decoder=decoder_for(capture), write_report=False)
 
     assert result.ok is True
-    assert result.duration == 10.25
-
-
-def test_validate_rejects_duration_over_10_25_seconds(video_file):
-    capture = FakeCapture(frame_count=42, fps=4.0)
-
-    result = validate_video(video_file, decoder=decoder_for(capture), write_report=False)
-
-    assert result.ok is False
-    assert any("10.25" in error for error in result.errors)
+    assert result.duration == 12.0
 
 
 def test_validate_accepts_one_percent_aspect_ratio_boundary(video_file):

@@ -8,7 +8,13 @@ from PIL import Image, ImageDraw
 import pytest
 
 import kling_workflow.assets as assets_module
-from kling_workflow.assets import AssetError, element_fingerprint, prepare_api_images, scan_sku_images
+from kling_workflow.assets import (
+    AssetError,
+    element_fingerprint,
+    prepare_api_images,
+    scan_project_materials,
+    scan_sku_images,
+)
 from kling_workflow.models import ProjectPaths
 
 
@@ -105,6 +111,79 @@ def test_scan_rejects_suffix_that_does_not_match_image_format(project, make_imag
         scan_sku_images(project, "KF1")
 
 
+def test_current_sku_preflight_classifies_only_local_files_and_marks_ambiguous_names(tmp_path):
+    import kling_workflow.assets as module
+
+    classify = getattr(module, "classify_current_sku_files", None)
+    assert callable(classify), "当前款号全文件分类预检尚未实现"
+    folder = tmp_path / "KF1"
+    folder.mkdir()
+    for name, contents in (
+        ("正面.jpg", b"front"),
+        ("背面.png", b"back"),
+        ("动作.mp4", b"action"),
+        ("店铺场景.png", b"scene-image"),
+        ("场景街景.mov", b"scene-video"),
+        ("面料.jpg", b"fabric"),
+        ("说明.txt", b"notes"),
+        ("未命名.jpg", b"ambiguous"),
+    ):
+        (folder / name).write_bytes(contents)
+
+    classified = classify(folder)
+
+    assert set(classified) >= {
+        "garment_front", "garment_back", "action_reference",
+        "scene_reference", "fabric_reference", "unrelated", "needs_review",
+    }
+    assert [Path(item).name for item in classified["garment_front"]] == ["正面.jpg"]
+    assert [Path(item).name for item in classified["garment_back"]] == ["背面.png"]
+    assert [Path(item).name for item in classified["action_reference"]] == ["动作.mp4"]
+    scenes = {Path(item["path"]).name: item["media_type"] for item in classified["scene_reference"]}
+    assert scenes == {"店铺场景.png": "image", "场景街景.mov": "video"}
+    assert [Path(item).name for item in classified["fabric_reference"]] == ["面料.jpg"]
+    assert [Path(item).name for item in classified["unrelated"]] == ["说明.txt"]
+    assert [Path(item).name for item in classified["needs_review"]] == ["未命名.jpg"]
+    assert len(classified["unrelated"]) == 1
+
+
+def test_scan_and_prepare_accept_jpeg_suffix_with_real_mpo_container(tmp_path):
+    sku = "JF95496780"
+    folder = tmp_path / "project" / "01_素材库" / sku
+    folder.mkdir(parents=True)
+    source_bytes = {}
+    for index, name in enumerate(("main.jpg", "detail.jpg", "scene.jpg"), start=1):
+        Image.new("RGB", (400, 600), (index * 20, index * 10, index * 5)).save(
+            folder / name,
+            format="MPO",
+            save_all=True,
+            append_images=[Image.new("RGB", (400, 600), (index * 5, index * 10, index * 20))],
+        )
+        source_bytes[name] = (folder / name).read_bytes()
+        with Image.open(folder / name) as source:
+            assert source.format == "MPO"
+    (folder / "需求.txt").write_text(
+        "主参考图：main.jpg\n"
+        "服装细节参考：detail.jpg\n"
+        "场景参考：scene.jpg\n"
+        "动作参考视频：无\n",
+        encoding="utf-8",
+    )
+    (folder / "审核标准.txt").write_text("人工复核。\n", encoding="utf-8")
+    paths = ProjectPaths(tmp_path / "project")
+
+    materials = scan_project_materials(paths, sku)
+    prepared = prepare_api_images(materials.images, tmp_path / "run" / "v001")
+
+    assert len(materials.images) == 3
+    for item in (prepared.frontal, *prepared.references):
+        with Image.open(item.api_path) as api_image:
+            assert api_image.format == "MPO"
+            assert api_image.size == (400, 600)
+        assert item.api_path.read_bytes() == source_bytes[item.source.name]
+    assert {path.name: path.read_bytes() for path in folder.glob("*.jpg")} == source_bytes
+
+
 @pytest.mark.parametrize(
     ("size", "message"),
     [((299, 1200), "边长.*300"), ((1200, 299), "边长.*300"), ((300, 1000), "比例"), ((1000, 300), "比例")],
@@ -130,7 +209,7 @@ def test_scan_accepts_inclusive_ratio_boundaries_and_sorts_roles(project, make_i
     assert all(len(item.sha256) == 64 for item in assets)
 
 
-def test_prepare_converts_webp_and_pads_first_frame_without_touching_sources(project, make_image, tmp_path):
+def test_prepare_converts_webp_and_preserves_first_frame_ratio_without_touching_sources(project, make_image, tmp_path):
     front = make_image(sku_dir(project) / "01正面.webp", size=(1200, 1200))
     draw_front = Image.open(front).convert("RGB")
     ImageDraw.Draw(draw_front).rectangle((350, 250, 850, 950), fill=(255, 0, 0))
@@ -141,9 +220,9 @@ def test_prepare_converts_webp_and_pads_first_frame_without_touching_sources(pro
     prepared = prepare_api_images(scan_sku_images(project, "KF1"), tmp_path / "run")
 
     with Image.open(prepared.first_frame) as first_frame:
-        assert first_frame.size == (1080, 1920)
+        assert first_frame.size == (1200, 1200)
         assert first_frame.getpixel((0, 0)) == (240, 240, 240)
-        assert first_frame.getpixel((540, 960)) == (255, 0, 0)
+        assert first_frame.getpixel((600, 600)) == (255, 0, 0)
     assert prepared.frontal.api_path.suffix.lower() == ".png"
     assert prepared.frontal.api_path != front
     assert prepared.frontal.source_sha256 == before[front]

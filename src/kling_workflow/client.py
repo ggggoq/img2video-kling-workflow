@@ -20,8 +20,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-import jwt
-
 from .assets import PreparedAssets
 
 
@@ -109,6 +107,7 @@ class RemoteVideo(RemoteTask):
     video_id: str | None = None
     download_url: str | None = field(default=None, repr=False, compare=False)
     duration: str | None = None
+    watermark_enabled: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -174,7 +173,7 @@ class KlingClient:
         self,
         base_url: str = BASE_URL,
         *,
-        token_provider: Callable[[], str],
+        api_key_provider: Callable[[], str],
         api_transport: httpx.BaseTransport | None = None,
         download_transport: httpx.BaseTransport | None = None,
         host_resolver: Callable[[str], Iterable[str]] | None = None,
@@ -183,7 +182,7 @@ class KlingClient:
         if base_url.rstrip("/") != BASE_URL:
             raise KlingError("可灵 API 地址必须使用固定的北京域名")
         self.base_url = BASE_URL
-        self._token_provider = token_provider
+        self._api_key_provider = api_key_provider
         for name, transport in (
             ("API", api_transport),
             ("下载", download_transport),
@@ -321,6 +320,7 @@ class KlingClient:
         video_id: str | None = None
         download_url: str | None = None
         duration: str | None = None
+        watermark_enabled: bool | None = None
         result_map = _safe_mapping(_safe_mapping(payload.get("data")).get("task_result"))
         videos = result_map.get("videos")
         if videos is not None:
@@ -331,7 +331,16 @@ class KlingClient:
                 video_id = _safe_identifier(video.get("id"))
                 raw_url = video.get("url")
                 duration = _safe_text(video.get("duration"), limit=32) or None
-                if not video_id or not isinstance(raw_url, str) or not _valid_https_url(raw_url):
+                watermark_info = _safe_mapping(video.get("watermark_info"))
+                raw_watermark_enabled = watermark_info.get("enabled")
+                if type(raw_watermark_enabled) is bool:
+                    watermark_enabled = raw_watermark_enabled
+                if (
+                    not video_id
+                    or watermark_enabled is not False
+                    or not isinstance(raw_url, str)
+                    or not _valid_https_url(raw_url)
+                ):
                     raise KlingError("可灵视频查询缺少有效结果信息", request_id=task.request_id)
                 download_url = raw_url
         if task.status == "succeed" and not download_url:
@@ -341,6 +350,7 @@ class KlingClient:
             video_id=video_id,
             download_url=download_url,
             duration=duration,
+            watermark_enabled=watermark_enabled,
         )
 
     def query_video_by_external_id(self, external_task_id: str) -> RemoteVideo:
@@ -461,16 +471,16 @@ class KlingClient:
         json_body: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         try:
-            token = self._token_provider()
+            api_key = self._api_key_provider()
         except Exception:
-            raise KlingError("无法取得可灵访问令牌", kind="credential") from None
-        if not isinstance(token, str) or not token:
-            raise KlingError("无法取得可灵访问令牌", kind="credential") from None
+            raise KlingError("无法取得可灵 API Key", kind="credential") from None
+        if not isinstance(api_key, str) or not api_key:
+            raise KlingError("无法取得可灵 API Key", kind="credential") from None
         headers = {
-            "Authorization": f"Bearer {token}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
-        sensitive_values = _token_sensitive_values(token)
+        sensitive_values = {api_key}
         sensitive_values.update(_image_values(json_body))
         try:
             with _redact_transport_logs(sensitive_values):
@@ -661,6 +671,11 @@ def _safe_response(
                         "duration": _safe_text(
                             item.get("duration"), limit=32, sensitive_values=sensitive_values
                         ),
+                        "watermark_info": {
+                            "enabled": _safe_mapping(item.get("watermark_info")).get("enabled")
+                            if type(_safe_mapping(item.get("watermark_info")).get("enabled")) is bool
+                            else None
+                        },
                     }
                 )
             safe_result["videos"] = safe_videos
@@ -785,28 +800,6 @@ def _strict_response_identifier(
     ):
         raise KlingError(f"可灵响应中的 {field_name} 类型或内容无效")
     return value
-
-
-def _token_sensitive_values(token: str) -> set[str]:
-    sensitive = {token}
-    try:
-        claims = jwt.decode(
-            token,
-            key="",
-            algorithms=["HS256"],
-            options={
-                "verify_signature": False,
-                "verify_exp": False,
-                "verify_nbf": False,
-                "verify_aud": False,
-            },
-        )
-    except Exception:
-        return sensitive
-    access_key = claims.get("iss") if isinstance(claims, Mapping) else None
-    if isinstance(access_key, str) and access_key:
-        sensitive.add(access_key)
-    return sensitive
 
 
 def _validate_public_download_url(

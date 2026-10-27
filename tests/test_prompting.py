@@ -12,6 +12,7 @@ from kling_workflow.assets import PreparedAssets, PreparedImage
 from kling_workflow.models import ShotPlan
 from kling_workflow.prompting import (
     GARMENT_PROTECTION_SUFFIX,
+    OBJECT_CONTINUITY_SUFFIX,
     PromptError,
     build_video_payload,
     prompt_sha256,
@@ -21,11 +22,14 @@ from kling_workflow.prompting import (
 from kling_workflow.video_analysis import AnalysisManifest, VideoMetadata
 
 
+OBJECT_CONTINUITY_TEXT = OBJECT_CONTINUITY_SUFFIX
+
+
 def valid_shot(index=1, duration=5, action="模特正面自然站立"):
     return ShotPlan(
         index=index,
         duration=duration,
-        prompt=f"<<<element_1>>> {action}。{GARMENT_PROTECTION_SUFFIX}",
+        prompt=f"<<<element_1>>> {action}。{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}",
     )
 
 
@@ -78,16 +82,55 @@ def test_validate_shots_requires_contiguous_ordered_numbering():
         validate_shots([valid_shot(2, 5), valid_shot(1, 5)], duration=10)
 
 
-def test_validate_shots_requires_exact_total_duration_and_ten_second_cap():
+def test_validate_shots_requires_exact_total_duration_without_fixed_ten_second_cap():
     with pytest.raises(PromptError, match="分镜总时长必须等于 10 秒"):
         validate_shots([valid_shot(1, 4), valid_shot(2, 5)], duration=10)
-    with pytest.raises(PromptError, match="不超过 10 秒"):
-        validate_shots([valid_shot(1, 11)], duration=11)
+    validate_shots([valid_shot(1, 11)], duration=11)
 
 
 def test_validate_shots_requires_requested_duration_to_be_an_integer():
-    with pytest.raises(PromptError, match="请求总时长必须为整数秒"):
-        validate_shots([valid_shot(1, 10)], duration=10.0)
+    with pytest.raises(PromptError, match="10.5 秒.*整数秒"):
+        validate_shots([valid_shot(1, 10.5)], duration=10.5)
+
+
+def test_non_integer_duration_is_rejected_before_building_kling_request(tmp_path):
+    prepared = make_prepared_frame(tmp_path, "first-frame.png", png_frame_bytes())
+    with pytest.raises(PromptError, match="4.5 秒.*整数秒.*取整"):
+        build_video_payload(
+            prepared,
+            [valid_shot(1, 4.5)],
+            element_id=123,
+            external_task_id="offline-run",
+        )
+
+
+def test_exact_four_second_reference_keeps_original_speed_without_time_remapping():
+    markdown = render_prompt_markdown(
+        [valid_shot(1, 4)], duration=4, reference_duration_seconds=4.0
+    )
+    assert "4 秒" in markdown
+    assert "原速" in markdown
+    assert "压缩比例" not in markdown
+
+
+def test_mismatched_reference_duration_is_not_compressed_or_stretched():
+    with pytest.raises(PromptError, match="参考动作时长 4.5 秒.*不得压缩、加速或减速"):
+        render_prompt_markdown(
+            [valid_shot(1, 4)], duration=4, reference_duration_seconds=4.5
+        )
+
+
+def test_integral_float_shot_durations_are_encoded_as_exact_integer_seconds(tmp_path):
+    prepared = make_prepared_frame(tmp_path, "first-frame.png", png_frame_bytes())
+    payload = build_video_payload(
+        prepared,
+        [valid_shot(1, 2.0), valid_shot(2, 2.0, "缓慢转身")],
+        element_id=123,
+        external_task_id="offline-run",
+    )
+    assert payload["duration"] == "4"
+    assert [shot["duration"] for shot in payload["multi_prompt"]] == ["2", "2"]
+    assert not {"speed", "motion_speed"}.intersection(payload)
 
 
 def test_validate_shots_enforces_count_each_prompt_placeholder_and_fixed_suffix():
@@ -104,14 +147,163 @@ def test_validate_shots_enforces_count_each_prompt_placeholder_and_fixed_suffix(
         validate_shots([ShotPlan(1, 10, "<<<element_1>>> 模特正面站立")], duration=10)
 
 
+def test_validate_shots_requires_explicit_object_continuity_rule_per_shot():
+    prompt_without_object_rule = (
+        f"<<<element_1>>> 模特正面自然站立。{GARMENT_PROTECTION_SUFFIX}"
+    )
+
+    with pytest.raises(PromptError, match="固定物品连续性约束"):
+        validate_shots([ShotPlan(1, 10, prompt_without_object_rule)], duration=10)
+
+
+def test_object_interaction_requires_structured_confirmation_that_prop_exists_in_both_baselines():
+    contradictory = (
+        f"<<<element_1>>> 模特中途拿起新包并换手。"
+        f"{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}"
+    )
+
+    with pytest.raises(PromptError, match="物品动作与基准状态冲突"):
+        validate_shots([ShotPlan(1, 10, contradictory)], duration=10)
+
+
+def test_confirmed_existing_prop_may_be_used_without_globally_banning_bag_actions():
+    confirmed_marker = "<<<object_baseline:包|主参考图与输出首帧均确认存在>>>"
+    prompt = (
+        f"<<<element_1>>> {confirmed_marker} 模特将同一只包从左手换到右手，全程保持同一只包。"
+        f"{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}"
+    )
+
+    validate_shots([ShotPlan(1, 10, prompt)], duration=10)
+
+
+def test_object_conflict_after_garment_rule_cannot_escape_validation():
+    prompt = (
+        f"<<<element_1>>> 模特自然转身。{GARMENT_PROTECTION_SUFFIX}"
+        f"模特中途拿起新包。{OBJECT_CONTINUITY_SUFFIX}"
+    )
+
+    with pytest.raises(PromptError, match="固定保护约束|物品动作与基准状态冲突"):
+        validate_shots([ShotPlan(1, 10, prompt)], duration=10)
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "模特转身时肩上多了一只红色皮包",
+        "第六秒画面里出现一只手袋",
+        "模特从画面外接过一个背包",
+    ],
+)
+def test_common_new_object_phrasing_is_rejected(action):
+    prompt = (
+        f"<<<element_1>>> {action}。"
+        f"{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}"
+    )
+
+    with pytest.raises(PromptError, match="物品动作与基准状态冲突"):
+        validate_shots([ShotPlan(1, 10, prompt)], duration=10)
+
+
+def test_unconfirmed_object_interaction_is_rejected_even_without_new_object_wording():
+    prompt = (
+        f"<<<element_1>>> 模特将包从左手换到右手。"
+        f"{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}"
+    )
+
+    with pytest.raises(PromptError, match="物品动作与基准状态冲突"):
+        validate_shots([ShotPlan(1, 10, prompt)], duration=10)
+
+
+def test_generic_or_mismatched_object_baseline_cannot_authorize_bag_action():
+    prompts = [
+        (
+            "<<<element_1>>> <<<object_baseline:物品|主参考图与输出首帧均确认存在>>> "
+            f"模特将包从左手换到右手。{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}"
+        ),
+        (
+            "<<<element_1>>> <<<object_baseline:饰品|主参考图与输出首帧均确认存在>>> "
+            f"模特将包从左手换到右手。{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}"
+        ),
+    ]
+
+    for prompt in prompts:
+        with pytest.raises(PromptError, match="物品基准确认标记格式无效|物品动作与基准状态冲突"):
+            validate_shots([ShotPlan(1, 10, prompt)], duration=10)
+
+
+def test_confirmed_baseline_still_rejects_adding_a_second_prop():
+    marker = "<<<object_baseline:包|主参考图与输出首帧均确认存在>>>"
+    prompt = (
+        f"<<<element_1>>> {marker} 模特右手新增第二只包。"
+        f"{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}"
+    )
+
+    with pytest.raises(PromptError, match="物品动作与基准状态冲突"):
+        validate_shots([ShotPlan(1, 10, prompt)], duration=10)
+
+
+def test_fixed_rules_must_appear_once_in_canonical_tail_order():
+    prompts = [
+        (
+            f"<<<element_1>>> 模特自然转身。{GARMENT_PROTECTION_SUFFIX}"
+            f"{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}"
+        ),
+        (
+            f"<<<element_1>>> 模特自然转身。{OBJECT_CONTINUITY_SUFFIX}"
+            f"{GARMENT_PROTECTION_SUFFIX}"
+        ),
+    ]
+
+    for prompt in prompts:
+        with pytest.raises(PromptError, match="固定保护约束"):
+            validate_shots([ShotPlan(1, 10, prompt)], duration=10)
+
+
+def test_ordinary_garment_motion_without_prop_language_still_passes():
+    validate_shots([valid_shot(1, 10, "模特自然转身展示正侧背面")], duration=10)
+
+
 def test_validate_shots_enforces_per_shot_prompt_character_limit():
     too_long = f"<<<element_1>>> {'动作' * 500}{GARMENT_PROTECTION_SUFFIX}"
     with pytest.raises(PromptError, match="单段提示词不得超过 512 个字符"):
         validate_shots([ShotPlan(1, 10, too_long)], duration=10)
 
 
+def test_two_fixed_rules_preserve_exact_512_character_budget_and_payload_without_truncation(tmp_path):
+    prefix = "<<<element_1>>> "
+    fixed_tail = f"{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}"
+    exact_512 = prefix + ("动" * (512 - len(prefix) - len(fixed_tail))) + fixed_tail
+    over_512 = exact_512 + "作"
+    shot = ShotPlan(1, 10, exact_512)
+
+    validate_shots([shot], duration=10)
+    with pytest.raises(PromptError, match="单段提示词不得超过 512 个字符"):
+        validate_shots([ShotPlan(1, 10, over_512)], duration=10)
+
+    prepared = make_prepared_frame(tmp_path, "frame.png", png_frame_bytes())
+    payload = build_video_payload(
+        prepared,
+        [shot],
+        element_id=7,
+        external_task_id="budget-test",
+    )
+    assert payload["prompt"] == exact_512
+    assert len(payload["prompt"]) == 512
+
+
 def test_render_prompt_markdown_is_reviewable_and_hash_is_deterministic():
-    shots = [valid_shot(1, 4), valid_shot(2, 6, "缓慢转向侧面展示")]
+    shots = [
+        ShotPlan(
+            1,
+            4,
+            f"<<<element_1>>> 模特正面自然站立。{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_TEXT}",
+        ),
+        ShotPlan(
+            2,
+            6,
+            f"<<<element_1>>> 缓慢转向侧面展示。{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_TEXT}",
+        ),
+    ]
     markdown = render_prompt_markdown(
         shots,
         duration=10,
@@ -121,7 +313,8 @@ def test_render_prompt_markdown_is_reviewable_and_hash_is_deterministic():
 
     assert markdown.startswith("# 可灵图生视频提示词（等待确认）")
     assert "款号：KF123456" in markdown
-    assert "画幅：9:16" in markdown
+    assert "严格沿用款号主参考图的原始比例" in markdown
+    assert "不补边、不裁切、不强制 9:16" in markdown
     assert "模型：kling-v3" in markdown
     assert "模式：pro" in markdown
     assert "原生音频：关闭" in markdown
@@ -129,6 +322,8 @@ def test_render_prompt_markdown_is_reviewable_and_hash_is_deterministic():
     assert "参考动作与镜头分析" in markdown
     assert "缓慢转向侧面展示" in markdown
     assert markdown.count(GARMENT_PROTECTION_SUFFIX) == 2
+    assert markdown.count(OBJECT_CONTINUITY_TEXT) == 3
+    assert "动作参考中的冲突物品一律忽略" in markdown
     assert render_prompt_markdown(
         shots,
         duration=10,
@@ -155,6 +350,76 @@ def test_render_prompt_markdown_canonicalizes_nested_analysis_for_stable_hashing
 
     assert first == reordered
     assert prompt_sha256(first) == prompt_sha256(reordered)
+
+
+def test_render_prompt_markdown_rejects_multiple_shots_for_nested_continuous_reference():
+    analysis = {
+        "video_manifest": {
+            "videos": [
+                {
+                    "semantic_review": {
+                        "镜头连续性与真实切镜": "单一连续镜头",
+                    }
+                }
+            ]
+        }
+    }
+
+    with pytest.raises(PromptError, match="单一连续镜头，不得拆分"):
+        render_prompt_markdown(
+            [valid_shot(1, 4), valid_shot(2, 6, "补一个背面分镜")],
+            duration=10,
+            analysis=analysis,
+        )
+
+
+@pytest.mark.parametrize(
+    "continuity",
+    ["连续镜头，全程无切镜", "全程一镜到底，无真实切镜"],
+)
+def test_render_prompt_markdown_rejects_multiple_shots_for_natural_nested_continuity_synonyms(
+    continuity,
+):
+    analysis = {
+        "video_manifest": {
+            "videos": [
+                {"semantic_review": {"镜头连续性与真实切镜": continuity}}
+            ]
+        }
+    }
+
+    with pytest.raises(PromptError, match="单一连续镜头，不得拆分"):
+        render_prompt_markdown(
+            [valid_shot(1, 4), valid_shot(2, 6, "补一个背面分镜")],
+            duration=10,
+            analysis=analysis,
+        )
+
+
+@pytest.mark.parametrize(
+    "continuity",
+    ["单一连续镜头，在转身处出现剪辑", "固定连续镜头，结尾处有一次切镜"],
+)
+def test_render_prompt_markdown_does_not_treat_explicit_real_cut_as_continuous(continuity):
+    analysis = {
+        "video_manifest": {
+            "videos": [
+                {
+                    "semantic_review": {
+                        "镜头连续性与真实切镜": continuity
+                    }
+                }
+            ]
+        }
+    }
+
+    markdown = render_prompt_markdown(
+        [valid_shot(1, 4), valid_shot(2, 6, "转身后展示背面")],
+        duration=10,
+        analysis=analysis,
+    )
+
+    assert "转身后展示背面" in markdown
 
 
 def test_render_prompt_markdown_rejects_duration_mismatch_instead_of_silently_rewriting():
@@ -414,7 +679,42 @@ def test_build_video_payload_matches_kling_v3_pro_sound_off_portrait_contract(tm
     assert "prompt" not in payload
 
 
-def test_build_video_payload_rejects_first_frame_that_is_not_exactly_nine_by_sixteen(tmp_path):
+def test_build_video_payload_binds_full_confirmed_markdown_and_its_sha_to_each_shot(tmp_path):
+    first_frame = tmp_path / "first-frame.png"
+    first_frame.write_bytes(png_frame_bytes())
+    frontal = PreparedImage(
+        source=tmp_path / "01正面.jpg",
+        api_path=tmp_path / "01正面.jpg",
+        role="frontal",
+        source_sha256="a" * 64,
+        derived_sha256="b" * 64,
+    )
+    prepared = PreparedAssets("KF1", frontal, (), first_frame)
+    shots = [valid_shot(1, 4), valid_shot(2, 6, "转身并展示背面")]
+    confirmed = (
+        "# 动作时间轴\n0.00-5.00 秒：正面行走。\n"
+        "# 压缩映射\n15.03 秒映射至 10 秒，动作按时间比例压缩。\n"
+        "# 全局约束\n人物、衣服、机位保持一致；禁止额外切镜。\n"
+        "# 负面约束\n不得改变服装颜色、版型或细节。\n"
+        "# 元素引用\n使用 <<<element_1>>>。\n"
+    )
+    digest = prompt_sha256(confirmed)
+
+    payload = build_video_payload(
+        prepared,
+        shots,
+        element_id=163,
+        external_task_id="run-1",
+        full_prompt_markdown=confirmed,
+        confirmed_prompt_sha256=digest,
+    )
+
+    assert all(confirmed in row["prompt"] for row in payload["multi_prompt"])
+    assert all(f"SHA-256: {digest}" in row["prompt"] for row in payload["multi_prompt"])
+    assert all(shot.prompt in row["prompt"] for shot, row in zip(shots, payload["multi_prompt"]))
+
+
+def test_build_video_payload_rejects_first_frame_that_does_not_match_primary_image_ratio(tmp_path):
     first_frame = tmp_path / "square-frame.png"
     first_frame.write_bytes(png_frame_bytes((1080, 1080)))
     image = PreparedImage(
@@ -423,10 +723,12 @@ def test_build_video_payload_rejects_first_frame_that_is_not_exactly_nine_by_six
         role="frontal",
         source_sha256="a" * 64,
         derived_sha256="b" * 64,
+        width=600,
+        height=900,
     )
     prepared = PreparedAssets("KF1", image, (), first_frame)
 
-    with pytest.raises(PromptError, match="首帧必须为 1080×1920"):
+    with pytest.raises(PromptError, match="首帧比例与主参考图不一致"):
         build_video_payload(
             prepared, [valid_shot(1, 10)], element_id=163, external_task_id="run-1"
         )

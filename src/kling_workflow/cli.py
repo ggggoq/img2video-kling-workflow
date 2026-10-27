@@ -17,10 +17,12 @@ from pathlib import Path
 from pathlib import PureWindowsPath
 from typing import Mapping
 
-from .auth import encode_token
 from .client import BASE_URL, ConnectionResult, KlingClient, KlingError
 from .credentials import CredentialStore
+from .importer import ImportError as FolderImportError
+from .importer import import_and_prepare, infer_sku, preflight_current_sku_folder, suggest_standard_names
 from .models import ProjectPaths, RunRecord, ShotPlan
+from .processing_log import ProcessingLog, ProcessingLogError
 from .task_store import TaskStore
 from .validation import validate_video
 from .workflow import Workflow
@@ -28,13 +30,42 @@ from .workflow import Workflow
 
 _PROMPT_SHA = re.compile(r"^[0-9a-fA-F]{64}$")
 _MAX_JSON_BYTES = 1024 * 1024
-_OUTPUT_DIRS = ("01效果参考视频", "02款号参考图", "03生成结果", "04系统配置")
+_OUTPUT_DIRS = (
+    "01_素材库",
+    "02_待审核",
+    "03_审核通过",
+    "04_历史版本",
+    "05_系统配置",
+    "06_处理日志",
+    "成片",
+    "04系统配置",
+)
 _REPARSE_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _PROJECT_ROOT_ENV = "KLING_WORKFLOW_PROJECT_ROOT"
 _PROJECT_NAME = "kling-image-to-video-workflow"
+_KNOWN_COMMANDS = frozenset(
+    {
+        "init",
+        "prepare",
+        "suggest-names",
+        "classify-sku",
+        "import-and-prepare",
+        "register-external-task",
+        "complete-external-task",
+        "save-prompt",
+        "credential-status",
+        "credential-set",
+        "check-connection",
+        "generate",
+        "approve",
+        "resume",
+    }
+)
 _DEPENDENCY_ERROR = "命令依赖异常退出，操作未完成"
 _GENERIC_ERROR = "命令执行失败，请检查本地任务状态和输入文件"
 _CANCELLED_ERROR = "操作已取消"
+_PROCESSING_LOG_START_ERROR = "无法安全写入处理日志，操作未执行"
+_PROCESSING_LOG_FINISH_ERROR = "处理可能已经执行，但结束日志写入失败；请核对本地任务记录，禁止自动重试"
 _USAGE_ERROR = "命令参数无效，请按固定命令格式重新输入"
 _PAID_CONFIRMATION_ERROR = "开始生成必须提供 --confirm-paid-request"
 _CONNECTION_FAILURE_BY_KIND = {
@@ -80,6 +111,8 @@ _CLI_FAILURE_MESSAGES = frozenset(
         "动作分析 JSON 结构无效",
         "命令返回的数据结构无法安全序列化",
         "命令结果无法安全序列化",
+        _PROCESSING_LOG_START_ERROR,
+        _PROCESSING_LOG_FINISH_ERROR,
     }
 )
 
@@ -177,11 +210,7 @@ def _make_credential_store() -> CredentialStore:
 
 
 def _make_client(store: CredentialStore) -> KlingClient:
-    def token_provider() -> str:
-        access_key, secret_key = store.read()
-        return encode_token(access_key, secret_key)
-
-    return KlingClient(BASE_URL, token_provider=token_provider)
+    return KlingClient(BASE_URL, api_key_provider=store.read)
 
 
 def _make_workflow(
@@ -190,6 +219,8 @@ def _make_workflow(
     client: KlingClient | None = None,
     *,
     online: bool = False,
+    local_validation: bool = False,
+    processing_log: ProcessingLog | None = None,
 ) -> Workflow:
     paths = ProjectPaths(Path(root))
     return Workflow(
@@ -197,7 +228,14 @@ def _make_workflow(
         store=TaskStore(paths),
         credential_store=store,
         client=client,
-        validator=(lambda path: validate_video(path, write_report=False)) if online else None,
+        validator=(
+            lambda path, expected_aspect_ratio=9 / 16: validate_video(
+                path,
+                expected_aspect_ratio=expected_aspect_ratio,
+                write_report=False,
+            )
+        ) if online or local_validation else None,
+        processing_log=processing_log,
     )
 
 
@@ -209,6 +247,35 @@ def _build_parser() -> argparse.ArgumentParser:
 
     prepare = sub.add_parser("prepare", add_help=False)
     prepare.add_argument("--sku", required=True)
+    prepare.add_argument("--from", dest="from_version")
+
+    suggest = sub.add_parser("suggest-names", add_help=False)
+    suggest.add_argument("--source", type=Path, required=True)
+    suggest.add_argument("--sku")
+    suggest.add_argument("--roles-json", required=True)
+
+    classify = sub.add_parser("classify-sku", add_help=False)
+    classify.add_argument("--sku", required=True)
+
+    import_prepare = sub.add_parser("import-and-prepare", add_help=False)
+    import_prepare.add_argument("--source", type=Path, required=True)
+    import_prepare.add_argument("--sku", required=True)
+    import_prepare.add_argument("--roles-json")
+
+    external = sub.add_parser("register-external-task", add_help=False)
+    external.add_argument("--sku", required=True)
+    external.add_argument("--version", required=True)
+    external.add_argument("--prompt-sha", required=True)
+    external.add_argument("--task-id", required=True)
+    external.add_argument("--external-task-id", required=True)
+    external.add_argument("--provider", choices=("mcp", "api"), required=True)
+    external.add_argument("--confirm-paid-request", action="store_true", required=True)
+
+    external_result = sub.add_parser("complete-external-task", add_help=False)
+    external_result.add_argument("--sku", required=True)
+    external_result.add_argument("--version", required=True)
+    external_result.add_argument("--task-id", required=True)
+    external_result.add_argument("--video-path", type=Path, required=True)
 
     save = sub.add_parser("save-prompt", add_help=False)
     save.add_argument("--run", type=Path, required=True)
@@ -223,6 +290,10 @@ def _build_parser() -> argparse.ArgumentParser:
     generate.add_argument("--sku", required=True)
     generate.add_argument("--prompt-sha", required=True)
     generate.add_argument("--confirm-paid-request", action="store_true", required=True)
+
+    approve = sub.add_parser("approve", add_help=False)
+    approve.add_argument("--sku", required=True)
+    approve.add_argument("--version", required=True)
 
     resume = sub.add_parser("resume", add_help=False)
     resume.add_argument("--sku", required=True)
@@ -256,13 +327,17 @@ def _execute_with_unraisable_guard(
     args: argparse.Namespace | None = None
     result: object | None = None
     output_line: str | None = None
+    processing_log: ProcessingLog | None = None
+    command_argv = tuple(sys.argv[1:] if argv is None else argv)
     try:
         sys.unraisablehook = scoped_unraisable_hook
         try:
             try:
+                root = _project_root()
+                processing_log = _start_processing_log(root, command_argv)
                 parser = _build_parser()
-                args = parser.parse_args(argv)
-                result = _dispatch(args)
+                args = parser.parse_args(command_argv)
+                result = _dispatch(args, root=root, processing_log=processing_log)
                 output_line = _json_line(result)
                 outcome = (0, output_line, None)
             except _CliUsageError as error:
@@ -271,10 +346,17 @@ def _execute_with_unraisable_guard(
             except _CliFailure as error:
                 message = _safe_cli_message(error, _CLI_FAILURE_MESSAGES, _GENERIC_ERROR)
                 outcome = (2, None, message)
+            except FolderImportError as error:
+                message = str(error).strip()
+                if not message or len(message) > 512 or "\\" in message or ":\\" in message:
+                    message = _GENERIC_ERROR
+                outcome = (2, None, message)
             except SystemExit:
                 outcome = (2, None, _DEPENDENCY_ERROR)
             except KeyboardInterrupt:
                 outcome = (2, None, _CANCELLED_ERROR)
+            except ProcessingLogError:
+                outcome = (2, None, _PROCESSING_LOG_START_ERROR)
             except BaseException:
                 outcome = (2, None, _GENERIC_ERROR)
         finally:
@@ -283,16 +365,70 @@ def _execute_with_unraisable_guard(
             result = None
             output_line = None
             argv = None
+            command_argv = ()
             try:
                 gc.collect()
             except BaseException:
                 outcome = (2, None, _GENERIC_ERROR)
+            if processing_log is not None:
+                try:
+                    processing_log.finish(
+                        status=_processing_status(outcome),
+                        exit_code=outcome[0],
+                    )
+                except ProcessingLogError:
+                    outcome = (2, None, _PROCESSING_LOG_FINISH_ERROR)
     finally:
         sys.unraisablehook = previous_hook
 
     if observed[0]:
         return (2, None, _DEPENDENCY_ERROR)
     return outcome
+
+
+def _safe_arg_value(argv: tuple[str, ...], flag: str, pattern: re.Pattern[str]) -> str | None:
+    try:
+        index = argv.index(flag)
+        value = argv[index + 1]
+    except (ValueError, IndexError):
+        return None
+    if type(value) is not str or not pattern.fullmatch(value):
+        return None
+    return value
+
+
+def _start_processing_log(root: Path, argv: tuple[str, ...]) -> ProcessingLog:
+    requested_command = argv[0] if argv else "unknown"
+    command = requested_command if requested_command in _KNOWN_COMMANDS else "unknown"
+    paid_commands = {"generate", "register-external-task"}
+    read_only_commands = {"check-connection", "resume"}
+    if command in paid_commands:
+        network_mode = "paid"
+    elif command in read_only_commands:
+        network_mode = "read_only"
+    else:
+        network_mode = "offline"
+    return ProcessingLog.start(
+        root,
+        command=command,
+        sku=_safe_arg_value(argv, "--sku", re.compile(r"^[A-Za-z0-9_-]{1,64}$")),
+        version=_safe_arg_value(argv, "--version", re.compile(r"^v[0-9]{3,6}$")),
+        network_mode=network_mode,
+        paid_authorization_present=(
+            command in paid_commands and "--confirm-paid-request" in argv
+        ),
+    )
+
+
+def _processing_status(outcome: tuple[int, str | None, str | None]) -> str:
+    exit_code, _output, error = outcome
+    if exit_code == 0:
+        return "success"
+    if error == _CANCELLED_ERROR:
+        return "cancelled"
+    if error in _CLI_USAGE_MESSAGES:
+        return "refused"
+    return "failure"
 
 
 def _safe_cli_message(
@@ -308,34 +444,142 @@ def _safe_cli_message(
     return fallback
 
 
-def _dispatch(args: argparse.Namespace) -> dict[str, object]:
-    root = _project_root()
+def _dispatch(
+    args: argparse.Namespace,
+    *,
+    root: Path | None = None,
+    processing_log: ProcessingLog | None = None,
+) -> dict[str, object]:
+    root = _project_root() if root is None else root
     command = args.command
 
     if command == "init":
         return {"ok": True, "directories": [str(path) for path in _initialize_directories(root)]}
 
+    if command == "suggest-names":
+        try:
+            roles = json.loads(args.roles_json)
+        except (TypeError, ValueError):
+            raise FolderImportError("素材角色映射 JSON 格式无效") from None
+        if not isinstance(roles, Mapping) or any(
+            not isinstance(name, str) or not isinstance(role, str)
+            for name, role in roles.items()
+        ):
+            raise FolderImportError("素材角色映射必须是文件名到角色的对象")
+        sku = args.sku or infer_sku(args.source)
+        suggestions = suggest_standard_names(
+            args.source,
+            sku,
+            roles,
+            materials_root=root / "01_素材库",
+        )
+        copyable = [
+            f"{name} -> {suggestions[name]}"
+            for name in sorted(suggestions, key=lambda item: (item.casefold(), item))
+        ]
+        pending = sum(value == "待确认" for value in suggestions.values())
+        return {
+            "ok": True,
+            "sku": sku,
+            "total": len(suggestions),
+            "identified": len(suggestions) - pending,
+            "pending": pending,
+            "suggestions": suggestions,
+            "copyable_names": copyable,
+        }
+
+    if command == "classify-sku":
+        categories = preflight_current_sku_folder(root / "01_素材库", args.sku)
+        serialized: dict[str, list[object]] = {}
+        for category, entries in categories.items():
+            serialized[category] = [
+                {
+                    "name": Path(entry["path"]).name,
+                    "media_type": entry["media_type"],
+                }
+                if isinstance(entry, Mapping)
+                else Path(entry).name
+                for entry in entries
+            ]
+        return {"ok": True, "sku": args.sku, "classifications": serialized}
+
+    if command == "import-and-prepare":
+        workflow = _make_workflow(root, processing_log=processing_log)
+        try:
+            roles = None
+            if args.roles_json is not None:
+                try:
+                    roles = json.loads(args.roles_json)
+                except (TypeError, ValueError):
+                    raise FolderImportError("素材角色映射 JSON 格式无效") from None
+                if not isinstance(roles, Mapping) or any(
+                    not isinstance(name, str) or not isinstance(role, str)
+                    for name, role in roles.items()
+                ):
+                    raise FolderImportError("素材角色映射必须是文件名到角色的对象")
+            return import_and_prepare(
+                args.source,
+                args.sku,
+                workflow,
+                role_assignments=roles,
+            )
+        except FolderImportError:
+            raise
+        except Exception as error:
+            raise _CliFailure("素材导入或离线分析失败；素材已保留，请检查任务记录") from error
+
+    if command == "register-external-task":
+        if args.confirm_paid_request is not True:
+            raise _CliFailure("开始生成必须提供 --confirm-paid-request")
+        if not isinstance(args.prompt_sha, str) or not _PROMPT_SHA.fullmatch(args.prompt_sha):
+            raise _CliFailure("提示词 SHA 必须是 64 位十六进制字符串")
+        workflow = _make_workflow(root, processing_log=processing_log)
+        record = workflow.register_external_task(
+            sku=args.sku,
+            version=args.version,
+            prompt_sha256=args.prompt_sha.lower(),
+            task_id=args.task_id,
+            external_task_id=args.external_task_id,
+            provider=args.provider,
+            paid_confirmation=True,
+        )
+        return _run_record_result(record)
+
+    if command == "complete-external-task":
+        workflow = _make_workflow(root, local_validation=True, processing_log=processing_log)
+        record = workflow.complete_external_task(
+            sku=args.sku,
+            version=args.version,
+            task_id=args.task_id,
+            video_path=args.video_path,
+        )
+        return _run_record_result(record)
+
     if command == "credential-status":
         store = _make_credential_store()
         status = store.status()
-        if set(status) != {"access-key", "secret-key"} or any(
+        if set(status) != {"api-key"} or any(
             value not in {"PRESENT", "ABSENT"} for value in status.values()
         ):
             raise _CliFailure("无法安全读取可灵凭据状态")
-        return {"access-key": status["access-key"], "secret-key": status["secret-key"]}
+        return {"api-key": status["api-key"]}
 
     if command == "credential-set":
         _make_credential_store().set_interactive()
         return {"ok": True, "message": "凭据设置完成"}
 
     if command == "prepare":
-        workflow = _make_workflow(root)
-        run_dir = workflow.prepare(args.sku)
+        workflow = _make_workflow(root, processing_log=processing_log)
+        run_dir = (
+            workflow.prepare(args.sku, from_version=args.from_version)
+            if args.from_version is not None
+            else workflow.prepare(args.sku)
+        )
         return {"ok": True, "run_dir": str(run_dir)}
 
     if command == "save-prompt":
         analysis, shots = _load_prompt_inputs(root, args.run, args.analysis, args.shots)
-        workflow = _make_workflow(root)
+        workflow = _make_workflow(root, processing_log=processing_log)
         record = workflow.save_prompt(args.run, analysis, shots)
         return _run_record_result(record)
 
@@ -376,17 +620,21 @@ def _dispatch(args: argparse.Namespace) -> dict[str, object]:
         store = _make_credential_store()
         client = _make_client(store)
         try:
-            workflow = _make_workflow(root, store, client, online=True)
+            workflow = _make_workflow(root, store, client, online=True, processing_log=processing_log)
             record = workflow.generate(args.sku, args.prompt_sha.lower(), paid_confirmation=True)
             return _run_record_result(record)
         finally:
             _close_client(client)
 
+    if command == "approve":
+        workflow = _make_workflow(root, processing_log=processing_log)
+        return workflow.approve(args.sku, args.version)
+
     if command == "resume":
         store = _make_credential_store()
         client = _make_client(store)
         try:
-            workflow = _make_workflow(root, store, client, online=True)
+            workflow = _make_workflow(root, store, client, online=True, processing_log=processing_log)
             return _run_record_result(workflow.resume(args.sku))
         finally:
             _close_client(client)
@@ -452,9 +700,26 @@ def _load_prompt_inputs(
     try:
         _reject_reparse_components(run_dir)
         run_real = run_dir.resolve(strict=True)
-        results = (Path(root) / "03生成结果").resolve(strict=True)
+        project_root = Path(root)
+        sku = run_real.parent.parent.name if run_real.parent.name == ".workflow" else run_real.parent.name
+        results = ProjectPaths(project_root).results_for(sku).resolve(strict=True)
         relative = run_real.relative_to(results)
-        if len(relative.parts) != 2 or not _safe_existing_directory(run_real):
+        run_name = relative.parts[-1] if relative.parts else ""
+        valid_run_name = bool(re.fullmatch(r"(?:\d{8}-\d{6}|v\d{3,})", run_name))
+        valid_run_path = (
+            len(relative.parts) == 2
+                or (
+                len(relative.parts) == 3
+                and relative.parts[1] == ".workflow"
+                and run_name.startswith("v")
+            )
+        )
+        if (
+            not valid_run_path
+            or not valid_run_name
+                or relative.parts[0] != sku
+            or not _safe_existing_directory(run_real)
+        ):
             raise ValueError
         analysis_value = _read_bounded_json(analysis_path, run_real)
         shots_value = _read_bounded_json(shots_path, run_real)

@@ -141,15 +141,87 @@ def test_extract_manifest_samples_histogram_scene_boundaries_and_records_analysi
     )
     payload = manifest.to_dict()
     assert payload["semantic_analysis"]["fields"] == [
-        "动作顺序",
-        "朝向变化",
-        "景别与机位",
-        "运镜方式",
-        "剪辑节奏",
-        "建议分镜",
-        "应避免的动作",
+        "动作时间轴",
+        "身体朝向",
+        "转身方向与角度",
+        "左右手动作",
+        "手提物状态与换手",
+        "步伐",
+        "头部与视线",
+        "摆臂",
+        "衣服整理",
+        "插兜",
+        "机位高度",
+        "景别",
+        "构图",
+        "运镜",
+        "镜头连续性与真实切镜",
+        "未知与冲突",
     ]
-    assert "仅根据联系表可见证据" in payload["semantic_analysis"]["instruction"]
+    assert "仅根据本地生成的高密度联系表证据" in payload["semantic_analysis"]["instruction"]
+
+
+def test_dense_motion_evidence_defaults_to_quarter_second_and_exposes_exact_review_slots(
+    tmp_path,
+):
+    video, _ = make_video(tmp_path / "inputs" / "precise-motion.mp4")
+    frames = [solid_frame((40, 40, 40)) for _ in range(16)]
+    frames[4:8] = [solid_frame((220, 20, 20)) for _ in range(4)]
+    frames[8:12] = [solid_frame((20, 220, 20)) for _ in range(4)]
+    manifest = extract_analysis_manifest(
+        [video], tmp_path / "run", lambda _: FakeDecoder(frames, fps=4.0)
+    )
+
+    item = manifest.videos[0]
+    assert all(
+        right - left <= 0.250001
+        for left, right in zip(item.sample_timestamps, item.sample_timestamps[1:])
+    )
+    assert any(abs(timestamp - 2.0) <= 0.25 for timestamp in item.scene_boundaries)
+    payload = manifest.to_dict()
+    fields = payload["semantic_analysis"]["fields"]
+    assert {
+        "身体朝向",
+        "转身方向与角度",
+        "左右手动作",
+        "手提物状态与换手",
+        "步伐",
+        "头部与视线",
+        "衣服整理",
+        "插兜",
+        "机位高度",
+        "景别",
+        "构图",
+        "运镜",
+        "镜头连续性与真实切镜",
+    } <= set(fields)
+    assert "应避免的动作" not in fields
+    assert "关键动作不得改写为应避免的动作" in payload["semantic_analysis"]["instruction"]
+
+
+def test_30fps_dense_evidence_never_loses_quarter_second_anchors_near_scene_cuts(
+    tmp_path,
+):
+    video, _ = make_video(tmp_path / "inputs" / "30fps-motion.mp4")
+    cuts = {8, 20, 33, 40, 48, 55, 63, 70, 78, 85, 93, 100}
+    frames = []
+    state = 0
+    for frame_index in range(451):
+        if frame_index in cuts:
+            state = 1 - state
+        frames.append(solid_frame((255 * state, 255 * state, 255 * state)))
+
+    manifest = extract_analysis_manifest(
+        [video], tmp_path / "run", lambda _: FakeDecoder(frames, fps=30.0)
+    )
+
+    timestamps = manifest.videos[0].sample_timestamps
+    assert timestamps[0] == 0.0
+    assert timestamps[-1] >= 15.0
+    assert all(
+        right - left <= 0.25 + 1 / 30
+        for left, right in zip(timestamps, timestamps[1:])
+    )
 
 
 def test_streaming_sampling_retains_only_bounded_thumbnails_for_many_cuts(
@@ -201,13 +273,15 @@ def test_streaming_sampling_retains_only_bounded_thumbnails_for_many_cuts(
     item = manifest.videos[0]
     retained = retained_batches[0]
     assert item.status == "success"
-    assert len(retained) <= 60
-    assert len(item.sample_timestamps) <= 60
+    assert len(retained) <= video_analysis._MAX_INTERVAL_SAMPLES + video_analysis._MAX_SCENE_SAMPLES
+    assert len(item.sample_timestamps) <= video_analysis._MAX_INTERVAL_SAMPLES + video_analysis._MAX_SCENE_SAMPLES
     assert len(item.scene_boundaries) <= 15
     assert item.sample_timestamps == sorted(item.sample_timestamps)
     assert all(isinstance(frame, Image.Image) for _, frame in retained)
     assert all(frame.width <= 320 and frame.height <= 240 for _, frame in retained)
-    assert sum(len(frame.tobytes()) for _, frame in retained) <= 60 * 320 * 240 * 3
+    assert sum(len(frame.tobytes()) for _, frame in retained) <= (
+        video_analysis._MAX_INTERVAL_SAMPLES + video_analysis._MAX_SCENE_SAMPLES
+    ) * 320 * 240 * 3
 
 
 def test_streaming_scene_dedup_preserves_separated_boundaries_after_burst(tmp_path):

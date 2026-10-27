@@ -4,10 +4,12 @@ import hashlib
 import io
 import json
 import os
+import re
 import stat
 import tempfile
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from typing import Mapping
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -20,7 +22,7 @@ MIN_SIDE = 300
 MAX_BYTES = 10 * 1024 * 1024
 MIN_RATIO = 1 / 2.5
 MAX_RATIO = 2.5
-FIRST_FRAME_SIZE = (1080, 1920)
+MAX_FIRST_FRAME_SIDE = 4096
 _JPEG_QUALITY_STEPS = (95, 90, 85, 80, 75, 70, 65, 60, 55, 50, 45, 40)
 _FORMAT_BY_SUFFIX = {
     ".jpg": "JPEG",
@@ -36,17 +38,72 @@ _TRANSFORM_PARAMETERS = {
         "jpeg_quality_steps": list(_JPEG_QUALITY_STEPS),
     },
     "first_frame": {
-        "size": list(FIRST_FRAME_SIZE),
-        "fit": "contain",
-        "background": "median-of-four-corner-pixels",
-        "placement": "center",
+        "size": "source-proportional-with-4096px-maximum-side",
+        "fit": "contain-without-padding",
         "resampling": "lanczos",
     },
 }
+_PROJECT_ROLES = (
+    "主参考图",
+    "服装细节参考",
+    "场景参考",
+    "动作参考图",
+    "动作参考视频",
+)
+_PROJECT_IMAGE_ROLES = frozenset(_PROJECT_ROLES[:3])
+_PROJECT_ACTION_IMAGE_ROLE = "动作参考图"
+_PROJECT_MEDIA_SUFFIXES = ALLOWED_SOURCE_SUFFIXES | frozenset({".mp4", ".mov"})
+_PROJECT_MAPPING_PATTERN = re.compile(
+    r"^\s*(主参考图|服装细节参考|场景参考|动作参考图|动作参考视频)\s*[:：]\s*(.*?)\s*$"
+)
 
 
 class AssetError(ValueError):
     """A user-actionable problem with a SKU image or its prepared copy."""
+
+
+def classify_current_sku_files(folder: str | Path) -> dict[str, list[object]]:
+    """Classify only the immediate files in one SKU folder; ambiguous media needs review."""
+    directory = Path(folder)
+    if not directory.is_dir():
+        raise AssetError("当前款号素材目录不存在")
+    result: dict[str, list[object]] = {
+        "garment_front": [],
+        "garment_back": [],
+        "action_reference": [],
+        "scene_reference": [],
+        "fabric_reference": [],
+        "unrelated": [],
+        "needs_review": [],
+    }
+    image_suffixes = {".jpg", ".jpeg", ".png", ".webp"}
+    video_suffixes = {".mp4", ".mov"}
+    for path in sorted(directory.iterdir(), key=lambda item: item.name.casefold()):
+        if not path.is_file() or path.is_symlink():
+            continue
+        name = path.stem.casefold()
+        suffix = path.suffix.casefold()
+        is_image = suffix in image_suffixes
+        is_video = suffix in video_suffixes
+        if any(token in name for token in ("正面", "前片", "front")):
+            result["garment_front"].append(path)
+        elif any(token in name for token in ("背面", "后背", "背影", "back")):
+            result["garment_back"].append(path)
+        elif any(token in name for token in ("场景", "环境", "scene")) and (is_image or is_video):
+            result["scene_reference"].append(
+                {"path": path, "media_type": "image" if is_image else "video"}
+            )
+        elif any(token in name for token in ("动作", "action", "pose")) and (is_image or is_video):
+            result["action_reference"].append(path)
+        elif any(token in name for token in ("面料", "材质", "纹理", "fabric", "texture")) and is_image:
+            result["fabric_reference"].append(path)
+        elif suffix in {".txt", ".md"}:
+            result["unrelated"].append(path)
+        elif is_image or is_video:
+            result["needs_review"].append(path)
+        else:
+            result["unrelated"].append(path)
+    return result
 
 
 @dataclass(frozen=True)
@@ -66,6 +123,8 @@ class PreparedImage:
     role: str
     source_sha256: str
     derived_sha256: str
+    width: int | None = None
+    height: int | None = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +133,162 @@ class PreparedAssets:
     frontal: PreparedImage
     references: tuple[PreparedImage, ...]
     first_frame: Path
+
+
+@dataclass(frozen=True)
+class SkuMaterials:
+    sku: str
+    folder: Path
+    images: tuple[ImageAsset, ...]
+    action_videos: tuple[Path, ...]
+    request_text: str
+    review_standard: str
+    action_reference_images: tuple[ImageAsset, ...] = ()
+
+
+def scan_project_materials(
+    paths: ProjectPaths,
+    sku: str,
+    *,
+    reference_files: Mapping[str, list[str]] | None = None,
+) -> SkuMaterials:
+    """Validate one Gemini-style SKU folder and its explicit media mapping."""
+    _validate_sku(sku)
+    folder = paths.materials / sku
+    if not folder.is_dir():
+        raise AssetError(f"款号 {sku} 的素材目录不存在：{folder}")
+    request_path = folder / "需求.txt"
+    review_path = folder / "审核标准.txt"
+    request_text = _read_required_text(request_path, "需求.txt")
+    review_standard = _read_required_text(review_path, "审核标准.txt")
+
+    mapping: dict[str, list[str]] = {}
+    for line in request_text.splitlines():
+        match = _PROJECT_MAPPING_PATTERN.match(line)
+        if not match:
+            continue
+        role, raw = match.groups()
+        if role in mapping:
+            raise AssetError(f"需求文件中的素材角色重复：{role}")
+        value = raw.strip()
+        if value.startswith("[") and value.endswith("]"):
+            value = value[1:-1].strip()
+        if value in {"", "無", "无", "没有", "不提供", "可选", "选填"}:
+            mapping[role] = []
+        else:
+            mapping[role] = [
+                item.strip().strip("\"'")
+                for item in re.split(r"[、,，;；\n]+", value)
+                if item.strip()
+            ]
+    missing = [
+        role
+        for role in _PROJECT_ROLES
+        if role not in mapping and role != _PROJECT_ACTION_IMAGE_ROLE
+    ]
+    if missing:
+        raise AssetError(f"需求文件缺少明确素材映射：{'、'.join(missing)}")
+    mapping.setdefault(_PROJECT_ACTION_IMAGE_ROLE, [])
+    declared_mapping = mapping
+    if reference_files is not None:
+        if not isinstance(reference_files, Mapping) or set(reference_files) != set(_PROJECT_ROLES):
+            raise AssetError("参考组素材角色映射无效")
+        selected: dict[str, list[str]] = {}
+        for role in _PROJECT_ROLES:
+            names = reference_files[role]
+            if not isinstance(names, list) or any(
+                not isinstance(name, str) or not name for name in names
+            ):
+                raise AssetError(f"参考组素材角色映射无效：{role}")
+            if any(name not in mapping[role] for name in names):
+                raise AssetError(f"参考组素材未包含在正式需求映射中：{role}")
+            selected[role] = list(names)
+        mapping = selected
+    if len(mapping["主参考图"]) != 1:
+        raise AssetError("需求文件必须映射且只映射一张主参考图")
+
+    seen: dict[Path, str] = {}
+    images: list[ImageAsset] = []
+    videos: list[Path] = []
+    action_reference_images: list[ImageAsset] = []
+    resolved_folder = folder.resolve(strict=True)
+    for role in _PROJECT_ROLES:
+        for raw_name in mapping[role]:
+            relative = Path(raw_name)
+            windows_relative = PureWindowsPath(raw_name)
+            if (
+                not raw_name
+                or "\x00" in raw_name
+                or relative.is_absolute()
+                or windows_relative.is_absolute()
+                or windows_relative.drive
+                or any(part in {"", ".", ".."} for part in relative.parts)
+            ):
+                raise AssetError(f"素材路径必须是款号文件夹内的相对路径：{raw_name}")
+            path = folder / relative
+            try:
+                resolved = path.resolve(strict=True)
+                resolved.relative_to(resolved_folder)
+                metadata = path.lstat()
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise AssetError(f"素材不存在或超出款号文件夹：{raw_name}") from exc
+            if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+                raise AssetError(f"素材必须是款号文件夹内的普通文件：{raw_name}")
+            suffix = path.suffix.lower()
+            if suffix not in _PROJECT_MEDIA_SUFFIXES:
+                raise AssetError(f"素材类型不支持：{raw_name}")
+            if role in _PROJECT_IMAGE_ROLES and suffix not in ALLOWED_SOURCE_SUFFIXES:
+                raise AssetError(f"{role}只能映射图片：{raw_name}")
+            if role == "动作参考视频" and suffix not in {".mp4", ".mov"}:
+                raise AssetError(f"动作参考视频只能映射 MP4 或 MOV：{raw_name}")
+            if resolved in seen:
+                raise AssetError(f"同一素材重复映射：{seen[resolved]} 与 {role}")
+            seen[resolved] = role
+            if role in _PROJECT_IMAGE_ROLES:
+                images.append(_inspect_image(path, role))
+            elif role == _PROJECT_ACTION_IMAGE_ROLE:
+                action_reference_images.append(_inspect_image(path, role))
+            else:
+                videos.append(path)
+
+    declared_media_names = {
+        name for names in declared_mapping.values() for name in names
+    }
+    all_media = {
+        path.resolve()
+        for path in folder.rglob("*")
+        if path.is_file() and path.suffix.lower() in _PROJECT_MEDIA_SUFFIXES
+    }
+    declared_media = {
+        (folder / name).resolve(strict=False)
+        for name in declared_media_names
+    }
+    unmapped = sorted(all_media - declared_media, key=lambda item: str(item).casefold())
+    if unmapped:
+        names = "、".join(path.relative_to(resolved_folder).as_posix() for path in unmapped)
+        raise AssetError(f"发现未映射素材，不能按文件名或顺序猜测：{names}")
+
+    return SkuMaterials(
+        sku=sku,
+        folder=folder,
+        images=tuple(images),
+        action_videos=tuple(videos),
+        request_text=request_text,
+        review_standard=review_standard,
+        action_reference_images=tuple(action_reference_images),
+    )
+
+
+def _read_required_text(path: Path, label: str) -> str:
+    try:
+        if not path.is_file():
+            raise AssetError(f"款号文件夹内缺少 {label}")
+        text = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError) as exc:
+        raise AssetError(f"无法读取款号文件夹内的 {label}") from exc
+    if not text:
+        raise AssetError(f"款号文件夹内的 {label} 不能为空")
+    return text
 
 
 def sha256_file(path: Path) -> str:
@@ -124,11 +339,15 @@ def prepare_api_images(assets: tuple[ImageAsset, ...], run_dir: Path) -> Prepare
     ordered = tuple(
         sorted(assets, key=lambda asset: (asset.path.name.casefold(), asset.path.name))
     )
-    if not 2 <= len(ordered) <= 4:
-        raise AssetError("款号必须有 2–4 张参考图；最多 4 张")
-    if any(asset.role not in {"frontal", "reference"} for asset in ordered):
-        raise AssetError("参考图角色无效，只能是 frontal 或 reference")
-    fronts = [asset for asset in ordered if asset.role == "frontal"]
+    project_roles = any(asset.role in _PROJECT_IMAGE_ROLES for asset in ordered)
+    min_images = 1 if project_roles else 2
+    if not min_images <= len(ordered) <= 4:
+        expected = "1–4" if project_roles else "2–4"
+        raise AssetError(f"款号必须有 {expected} 张参考图；最多 4 张")
+    allowed_roles = {"frontal", "reference", *_PROJECT_IMAGE_ROLES}
+    if any(asset.role not in allowed_roles for asset in ordered):
+        raise AssetError("参考图角色无效")
+    fronts = [asset for asset in ordered if asset.role in {"frontal", "主参考图"}]
     if len(fronts) != 1:
         raise AssetError("参考图必须恰好有一张正面图")
     try:
@@ -140,7 +359,7 @@ def prepare_api_images(assets: tuple[ImageAsset, ...], run_dir: Path) -> Prepare
 
     sku = ordered[0].path.parent.name
     frontal_asset = fronts[0]
-    reference_assets = tuple(asset for asset in ordered if asset.role == "reference")
+    reference_assets = tuple(asset for asset in ordered if asset is not frontal_asset)
     all_assets = (frontal_asset, *reference_assets)
 
     prepared_payloads: list[tuple[ImageAsset, Path, bytes, str]] = []
@@ -177,6 +396,8 @@ def prepare_api_images(assets: tuple[ImageAsset, ...], run_dir: Path) -> Prepare
             role=asset.role,
             source_sha256=asset.sha256,
             derived_sha256=derived_hash,
+            width=asset.width,
+            height=asset.height,
         )
         for asset, api_path, _, derived_hash in prepared_payloads
     )
@@ -194,6 +415,8 @@ def element_fingerprint(prepared: PreparedAssets) -> str:
             "role": item.role,
             "source": item.source_sha256,
             "derived": item.derived_sha256,
+            "width": item.width,
+            "height": item.height,
         }
         for item in (prepared.frontal, *prepared.references)
     ]
@@ -201,7 +424,7 @@ def element_fingerprint(prepared: PreparedAssets) -> str:
         {
             "sku": prepared.sku,
             "images": rows,
-            "first_frame": "1080x1920-pad",
+            "first_frame": "native-aspect-proportional",
             "transforms": _TRANSFORM_PARAMETERS,
         },
         sort_keys=True,
@@ -335,14 +558,21 @@ def _inspect_snapshot(path: Path, role: str, snapshot: bytes) -> ImageAsset:
             image_format = image.format
             width, height = image.size
             image.verify()
+        with Image.open(io.BytesIO(snapshot)) as image:
+            orientation = image.getexif().get(274, 1)
     except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
         raise AssetError(f"图片无法读取或已损坏：{path}") from exc
 
     expected_format = _FORMAT_BY_SUFFIX[path.suffix.lower()]
-    if image_format != expected_format:
+    accepted_formats = {expected_format}
+    if path.suffix.lower() in {".jpg", ".jpeg"}:
+        accepted_formats.add("MPO")
+    if image_format not in accepted_formats:
         raise AssetError(f"图片扩展名与图片格式不一致：{path}")
     if min(width, height) < MIN_SIDE:
         raise AssetError(f"图片边长不得小于 {MIN_SIDE} 像素：{path}")
+    if orientation in {5, 6, 7, 8}:
+        width, height = height, width
     ratio = width / height
     if not MIN_RATIO <= ratio <= MAX_RATIO:
         raise AssetError(f"图片长宽比例必须在 1:2.5 到 2.5:1 之间：{path}")
@@ -449,17 +679,29 @@ def _make_first_frame(payload: bytes, source_path: Path) -> bytes:
         with Image.open(io.BytesIO(payload)) as opened:
             image = ImageOps.exif_transpose(opened).copy()
         rgb = _to_rgb(image)
-        background = _corner_median(rgb)
-        fitted = ImageOps.contain(rgb, FIRST_FRAME_SIZE, method=Image.Resampling.LANCZOS)
-        canvas = Image.new("RGB", FIRST_FRAME_SIZE, background)
-        offset = (
-            (FIRST_FRAME_SIZE[0] - fitted.width) // 2,
-            (FIRST_FRAME_SIZE[1] - fitted.height) // 2,
-        )
-        canvas.paste(fitted, offset)
-        buffer = io.BytesIO()
-        canvas.save(buffer, format="PNG", optimize=True)
-        return buffer.getvalue()
+        longest_side = max(rgb.size)
+        if longest_side > MAX_FIRST_FRAME_SIDE:
+            scale = MAX_FIRST_FRAME_SIDE / longest_side
+            rgb = rgb.resize(
+                (max(1, round(rgb.width * scale)), max(1, round(rgb.height * scale))),
+                Image.Resampling.LANCZOS,
+            )
+        while True:
+            buffer = io.BytesIO()
+            rgb.save(buffer, format="PNG", optimize=True)
+            payload = buffer.getvalue()
+            if len(payload) <= MAX_BYTES:
+                return payload
+            if max(rgb.size) <= MIN_SIDE:
+                raise AssetError(f"无法在保留主参考图比例的前提下将首帧压缩到 10 MB 以内：{source_path}")
+            scale = min(0.9, (MAX_BYTES / len(payload)) ** 0.5 * 0.95)
+            next_size = (
+                max(MIN_SIDE, round(rgb.width * scale)),
+                max(MIN_SIDE, round(rgb.height * scale)),
+            )
+            if next_size == rgb.size:
+                raise AssetError(f"无法在保留主参考图比例的前提下压缩首帧：{source_path}")
+            rgb = rgb.resize(next_size, Image.Resampling.LANCZOS)
     except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
         raise AssetError(f"无法从正面参考图制作首帧：{source_path}") from exc
 

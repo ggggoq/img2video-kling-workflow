@@ -183,6 +183,27 @@ def test_processing_log_records_model_role_reason_and_limits_sol_to_one_review(t
     assert all("hidden reasoning" not in line.lower() for line in lines)
 
 
+def test_processing_log_preserves_legacy_timestamp_task_context(tmp_path):
+    from kling_workflow.processing_log import ProcessingLog
+
+    log = ProcessingLog.start(
+        tmp_path,
+        command="record-role-step",
+        sku="KF1",
+        version="20261027-120000",
+        network_mode="offline",
+        paid_authorization_present=False,
+    )
+    log.record_step(
+        model="Sol", role="review", reason="复核旧目录任务", result="approved",
+        sku="KF1", version="20261027-120000", prompt_sha256="a" * 64,
+    )
+    log.finish(status="success", exit_code=0)
+    entries = [json.loads(line) for line in log.path.read_text(encoding="utf-8").splitlines()]
+    assert entries[0]["version"] == "20261027-120000"
+    assert entries[1]["version"] == "20261027-120000"
+
+
 def test_beginner_guide_has_copy_ready_examples_and_operating_boundaries():
     text = GUIDE_PATH.read_text(encoding="utf-8")
 

@@ -7,6 +7,7 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 from PIL import Image
 
@@ -44,6 +45,18 @@ _VIDEO_ROW_KEYS = frozenset(
         "contact_sheet",
         "error",
         "semantic_review",
+        "absolute_path",
+        "file_size_bytes",
+        "mtime_ns",
+        "aspect_ratio",
+        "decode_status",
+        "key_frames",
+        "action_timeline",
+        "shot_table",
+        "camera_angle",
+        "person_orientation",
+        "transitions",
+        "final_conclusion",
     }
 )
 _CUT_EDIT_TERMS = re.compile(r"切镜|切换镜头|镜头切换|剪辑|转场")
@@ -245,6 +258,7 @@ def render_prompt_markdown(
         f"- 款号：{sku or '未指定'}",
         "- 模型：kling-v3",
         "- 模式：pro",
+        "- 速度策略：standard（本地固定策略；接口不提供速度字段时不向接口发送该策略字段）",
         aspect_line,
         "- 原生音频：关闭",
         f"- 物品连续性最高优先级：{OBJECT_CONTINUITY_SUFFIX}",
@@ -277,19 +291,14 @@ def render_prompt_markdown(
         ):
             raise PromptError("参考视频时长记录无效")
         reference_duration = float(reference_duration_seconds)
-        if reference_duration > float(requested_duration) + 1e-9:
+        if not math.isclose(reference_duration, float(requested_duration), rel_tol=0, abs_tol=1e-9):
             raise PromptError(
-                f"参考动作时长 {reference_duration:g} 秒超过请求时长 {requested_duration:g} 秒；"
-                "不得压缩、加速或减速"
+                f"参考动作时长 {reference_duration:g} 秒与分镜总时长 {requested_duration:g} 秒必须完全相等；"
+                "参考动作时长是唯一时长来源，不得压缩、加速或减速，不得截断或补帧"
             )
-        if math.isclose(reference_duration, float(requested_duration), rel_tol=0, abs_tol=1e-9):
-            lines.append(
-                f"- 参考时长：{reference_duration:g} 秒；动作按原速呈现，不得加速、减速或删减。"
-            )
-        else:
-            lines.append(
-                f"- 参考时长：{reference_duration:g} 秒；动作按原速呈现，剩余时间保持最后画面，不得加速或减速。"
-            )
+        lines.append(
+            f"- 参考时长：{reference_duration:g} 秒；动作按原速呈现，不得加速、减速、截断、补帧或删减。"
+        )
     else:
         lines.append(
             "- 依据每 0.25 秒证据逐项复刻完整动作时间轴并保持原速；无法确认的动作标为未知，全部可见动作按原顺序保留，不得删减。"
@@ -395,7 +404,7 @@ def _validate_canonical_video_manifest(analysis: Mapping[str, object]) -> None:
             raise PromptError(f"参考视频分析未完整成功，禁止生成提示词：{path}：{detail}")
         if error not in (None, ""):
             raise PromptError(f"参考视频分析清单状态与错误字段不一致：{path}：{error}")
-        if set(video) != _VIDEO_ROW_KEYS:
+        if not _VIDEO_ROW_KEYS <= set(video) or not set(video) <= _VIDEO_ROW_KEYS | {"role"}:
             raise PromptError(f"参考视频分析清单视频行字段不符合规范：{path}")
         if not _valid_video_row(video):
             raise PromptError(f"参考视频分析清单视频行数据无效：{path}")
@@ -485,6 +494,28 @@ def _valid_video_row(video: Mapping[str, object]) -> bool:
         if list(values) != sorted(values):
             return False
     if not isinstance(video.get("contact_sheet"), str) or not video["contact_sheet"].strip():
+        return False
+    if not isinstance(video.get("absolute_path"), str) or not Path(video["absolute_path"]).is_absolute():
+        return False
+    for key in ("file_size_bytes", "mtime_ns"):
+        value = video.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return False
+    if (
+        not _is_finite_number(video.get("aspect_ratio"))
+        or video["aspect_ratio"] <= 0
+        or not math.isclose(video["aspect_ratio"], video["width"] / video["height"], rel_tol=0, abs_tol=1e-9)
+        or video.get("decode_status") != "complete"
+    ):
+        return False
+    if any(not isinstance(video.get(key), list) for key in ("key_frames", "action_timeline", "shot_table")):
+        return False
+    if any(
+        not isinstance(video.get(key), str) or not video[key].strip()
+        for key in ("camera_angle", "person_orientation", "transitions", "final_conclusion")
+    ):
+        return False
+    if "role" in video and video["role"] not in {"action_reference", "scene_reference"}:
         return False
     review = video.get("semantic_review")
     return (
@@ -596,6 +627,7 @@ def build_video_payload(
         "element_list": [{"element_id": element_id}],
         "duration": str(duration),
         "mode": "pro",
+        "local_generation_policy": {"speed": "standard"},
         "sound": "off",
         "external_task_id": external_task_id,
         "watermark_info": {"enabled": False},

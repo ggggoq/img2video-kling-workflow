@@ -55,11 +55,11 @@ def _offline_analyzer(video_paths, run_dir):
                 sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                 backend_name="offline-fixture",
                 frame_count=2,
-                fps=1.0,
+                fps=0.2,
                 width=48,
                 height=64,
-                duration_seconds=2.0,
-                sample_timestamps=[0.0, 1.0],
+                duration_seconds=10.0,
+                sample_timestamps=[0.0, 5.0],
                 contact_sheet=Path(run_dir) / "contact.png",
             )
         )
@@ -162,6 +162,8 @@ def test_explicit_approval_copies_pending_video_once_and_records_hash(tmp_path):
     source_stat = source.stat()
     report = {
         "validated": True,
+        "watermark_enabled": False,
+        "watermark_verification": "verified_no_watermark",
         "candidate": source.name,
         "size_bytes": source_stat.st_size,
         "sha256": digest,
@@ -191,6 +193,7 @@ def test_explicit_approval_copies_pending_video_once_and_records_hash(tmp_path):
                 "sha256": digest,
                 "video_task_id": "offline-task-1",
                 "video_external_id": "offline-external-1",
+                "watermark_enabled": False,
             },
         },
         create=True,
@@ -253,7 +256,7 @@ def test_prompt_refuses_to_compress_reference_actions_into_a_shorter_request():
         10,
         f"<<<element_1>>> 按原动作顺序完成全部动作，保持连续镜头。{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}",
     )
-    with pytest.raises(PromptError, match="参考动作时长 15.03 秒超过请求时长 10 秒；不得压缩"):
+    with pytest.raises(PromptError, match="时长.*完全相等"):
         render_prompt_markdown(
             [shot], duration=10, reference_duration_seconds=15.03
         )
@@ -403,6 +406,10 @@ def test_modified_source_change_blocks_submission_before_remote_calls(tmp_path):
             {"动作时间轴": "0–2 秒：未知；仅为离线测试夹具。", "镜头连续性与真实切镜": "未知"},
         ),
         [shot],
+    )
+    workflow.record_role_step(
+        sku=SKU, version=run_dir.name, model="Sol", role="review",
+        reason="复核保存后的提示词", result="approved", evidence=record.prompt_sha256,
     )
     source_video.write_bytes(b"changed source version")
 

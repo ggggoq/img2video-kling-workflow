@@ -42,3 +42,36 @@
 - 当前实现能依据服务端无水印元数据 fail-closed，并拒绝本地验证器显式报告的 `watermark_detected=true`；但现有本地视频验证器没有独立、经过验证的右下角可灵 AI 水印视觉检测器，因此不能声称自动识别了所有实际水印。元数据缺失仍会拒绝下载，残余风险是服务端错误地标记无水印且本地检查未检测到。
 - Sol 单次审核限制是 `ProcessingLog` 实例生命周期内的限制；跨多个重新创建的日志实例不做全局持久化计数。规则文件声明每个款号任务只进行一次审核，但更强的持久化审计计数仍需后续设计。
 - 测试中的 1 个 junction 用例受当前 Windows 权限限制而跳过；其余聚焦与目录结构批次均通过。
+
+## Sol 复审 Fix round 1（2026-10-27）
+
+### 修复内容
+
+- `src/kling_workflow/prompting.py`、`src/kling_workflow/workflow.py`：动作参考视频时长成为分镜总时长唯一来源，二者必须完全一致；4.5 秒参考 + 5 秒分镜在 payload 构造/付费请求前失败；多个动作视频时长冲突进入待处理；场景视频只用于分析，不参与动作参考时长选择。不取整、截断、补末帧或改变速度。
+- `src/kling_workflow/assets.py`、`src/kling_workflow/importer.py`、`src/kling_workflow/workflow.py`：场景视频从正式角色导入到资产准备、分析和绑定流程；旧格式款号目录将已绑定 MP4/MOV 排除在图片扫描之外；正/背面只由图片媒体类型命中，视频/文本不会误分类成服装图。旧格式 `prepare()` 只接受当前款号目录中的参考视频，不枚举共享 `01效果参考视频`。
+- `src/kling_workflow/workflow.py`、`src/kling_workflow/cli.py`：Sol 最终审核结果绑定款号、版本与提示词 SHA 并持久化；重建工作流后仍保持审核状态，生成/外部任务注册前必须存在 approved 记录；增加明确的人工无水印复核记录入口。下载成功门禁要求服务端 `watermark_enabled=False` 和本地/人工 `verified_no_watermark`；未检测、unknown、带水印、无服务端证明都 fail-closed，不登记成功。
+- `src/kling_workflow/processing_log.py`、`src/kling_workflow/cli.py`：Luna 初稿、Sol 审核、Web/source 查询与本地 query/download 都记录职责、原因和结果，并在适用时绑定 SKU、版本、提示词 SHA。兼容旧布局的时间戳版本名，避免审核状态和处理日志版本不一致。
+- `src/kling_workflow/video_analysis.py`、`src/kling_workflow/video_cache.py`、`src/kling_workflow/prompting.py`：缓存命中要求绝对路径、大小、mtime、duration/FPS/分辨率/比例、完整解码状态、关键帧、动作时间轴、分镜表、镜头角度、人物朝向、衔接和最终结论等完整字段；缺项按 miss。缓存复用只复用视频证据，服装语义仍按 SKU 单独检查。
+- `src/kling_workflow/prompting.py`、`src/kling_workflow/client.py`：工作流本地策略明确写入 `standard`；因 API payload 合同没有速度字段，客户端不会伪造/发送未支持字段，也不会使用 fast/ultrafast。
+- 测试更新/新增：`tests/test_assets.py`、`tests/test_cli.py`、`tests/test_client.py`、`tests/test_gemini_parity.py`、`tests/test_importer.py`、`tests/test_prompting.py`、`tests/test_skill_contract.py`、`tests/test_workflow.py`。没有新增或复用“一个参考视频建立一个动作模板”。
+
+### TDD 红 / 绿证据
+
+- 新增/收紧复审回归覆盖后、修复前的红灯：定向运行 10 个复审用例时 **10 failed，退出码 1**。包括参考 4.5/分镜 5 秒未拒绝、缓存缺字段仍命中、场景视频未能正式导入、重建工作流后没有持久 Sol 门禁、共享目录回退、动作参考时长冲突和未知水印验证状态通过等。
+- 时间戳目录职责日志边界先加测试后运行：`tests/test_skill_contract.py::test_processing_log_preserves_legacy_timestamp_task_context` 因时间戳版本不在安全版本格式内失败（退出码 1）；新增旧格式扫描测试 `tests/test_assets.py::test_legacy_image_scan_ignores_bound_video_media` 因 MP4 被当作不支持图片失败（退出码 1）。随后仅扩展时间戳安全格式，并让图片扫描识别视频媒体但不把它们计入图片数。
+- 聚焦复审命令（包括 4.5 秒时长、标准速度、媒体优先分类、当前款号正式目录只读集成、完整缓存合同、场景视频导入/准备/分析、持久 Sol 审核、旧共享目录拒绝、水印未知 fail-closed、时间戳职责日志）：**14 passed，退出码 0**。
+- 随后因新门禁暴露旧合成夹具不一致，更新夹具与断言（让测试视频时长和分镜相符、为有意成功的付费测试写入 Sol 审核/无水印证明、允许场景图片角色正式准备）；对应失败回归批次修复后 **25 passed，退出码 0**。
+
+### 最终验证
+
+- 完整本地批次：`$env:PYTEST_ADDOPTS='--basetemp=.pytest-tmp-fix-batch-final'; .\.venv\Scripts\python.exe -m pytest -q` — **退出码 0；534 passed, 6 skipped，272.78 秒**。6 项跳过均为当前 Windows junction/symlink/reparse-point 创建权限不具备。
+- 真实目录只读集成测试：`tests/test_assets.py::test_readonly_integration_on_formal_materials_directory` 直接使用正式项目 `01_素材库/JF95496780`，验证实际素材角色解析并对比读取前后的文件名、大小和 mtime；**测试通过，目录内容未改动**。它是本次唯一真实素材样本；其他 pytest `tmp_path` 工作流/导入夹具是合成布局，不将合成夹具称为真实目录验收。
+- `git diff --check` — **退出码 0**；无空白错误（Git 仅提示现有工作树文件使用 CRLF 的 line-ending warning）。
+
+### IMPLEMENTER 自审与未解决风险
+
+- **唯一时长源：**实际选中的 action-reference 行绑定其时长；多条 action 行必须同长，否则清晰报待处理；scene-reference 行不会覆盖动作时长；分镜总长不匹配在请求构造前被拒绝。
+- **范围与资产：**只读取显式当前 SKU 路径/清单；没有共享效果目录回退。真实只读样本验证正式 `01_素材库/JF95496780` 中主图、正反服装细节、面料图与动作视频映射，合成导入测试覆盖 scene video 到正式分析路径。
+- **审核/交付：**Sol approved 记录与 SKU/版本/提示词 SHA 一致才可付费；审核不随 Workflow 重建消失。服务端无水印声明必须是 false 且待审核文件需要明确 `verified_no_watermark`；本地 validator 尚不做可靠像素级水印检测，因此实际需通过人工复核命令记录待审核文件证据。unknown 不会自动完成或归档。
+- **速度与缓存：**标准速度作为工作流本地规则显式保存；远端 API 未提供可验证速度字段，故不发送未支持 payload 字段。缓存必需字段齐全才命中，不缓存/复用服装一致性结论。没有创建动作模板。
+- **剩余风险：**人工水印复核的可靠性依赖操作者真实检查最终候选视频；系统可校验复核状态、候选哈希及服务端声明，但不能替代人眼。没有真实可灵服务端/付费调用，也没有真实视频自动水印视觉检测器的验收；按用户要求未联网、未调用 MCP/凭证/付费接口。Windows 链接权限造成 6 个测试跳过。

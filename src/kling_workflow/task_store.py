@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -7,6 +8,7 @@ from kling_workflow.models import ProjectPaths, RunRecord, TaskStatus
 
 
 _RECORD_NAME = "任务记录.json"
+_VERSION_NAME = re.compile(r"^v(\d{3,})$")
 _WINDOWS_INVALID_FILENAME_CHARACTERS = frozenset('<>:"/\\|?*')
 _WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
     (
@@ -55,6 +57,21 @@ def _atomic_json(path: Path, payload: dict[str, object]) -> None:
     os.replace(temp, path)
 
 
+def _record_path(run_dir: Path) -> Path:
+    run_dir = Path(run_dir)
+    if run_dir.parent.name == ".workflow" and _VERSION_NAME.fullmatch(run_dir.name):
+        return run_dir.parent.parent / f"{run_dir.name}.json"
+    return run_dir / _RECORD_NAME
+
+
+def _write_exclusive_json(path: Path, payload: dict[str, object]) -> None:
+    with path.open("x", encoding="utf-8", newline="\n") as stream:
+        json.dump(payload, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 class TaskStore:
     def __init__(self, paths: ProjectPaths) -> None:
         self.paths = paths
@@ -62,18 +79,59 @@ class TaskStore:
     def create_run(self, sku: str, *, now: datetime | None = None) -> RunRecord:
         _validate_sku_segment(sku)
 
-        timestamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%d-%H%M%S")
-        sku_dir = self.paths.results / sku
+        sku_dir = self.paths.results_for(sku) / sku
         sku_dir.mkdir(parents=True, exist_ok=True)
-        run_dir = sku_dir / timestamp
-        run_dir.mkdir(exist_ok=False)
+        new_layout = (self.paths.materials / sku).is_dir()
+        if new_layout:
+            run_dir = self._create_version_run(sku, sku_dir)
+        else:
+            timestamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%d-%H%M%S")
+            run_dir = sku_dir / timestamp
+            run_dir.mkdir(exist_ok=False)
 
         record = RunRecord(sku=sku, run_dir=run_dir, status=TaskStatus.ANALYZING)
-        _atomic_json(run_dir / _RECORD_NAME, self._payload(record))
+        if new_layout:
+            _write_exclusive_json(_record_path(run_dir), self._payload(record))
+        else:
+            _atomic_json(run_dir / _RECORD_NAME, self._payload(record))
         return record
 
+    def _create_version_run(self, sku: str, history_sku_dir: Path) -> Path:
+        bases = (
+            self.paths.history / sku,
+            self.paths.pending / sku,
+            self.paths.approved / sku,
+        )
+        for _ in range(1000):
+            used: set[int] = set()
+            for base in bases:
+                if not base.exists():
+                    continue
+                for path in base.rglob("*"):
+                    for part in path.relative_to(base).parts:
+                        match = _VERSION_NAME.fullmatch(part)
+                        if match:
+                            used.add(int(match.group(1)))
+                    direct_file = re.fullmatch(r"v(\d+)\.(?:json|mp4)$", path.name, re.IGNORECASE)
+                    approved_file = re.fullmatch(
+                        re.escape(sku) + r"_v(\d+)\.mp4", path.name, re.IGNORECASE
+                    )
+                    for match in (direct_file, approved_file):
+                        if match:
+                            used.add(int(match.group(1)))
+            version = f"v{max(used, default=0) + 1:03d}"
+            workflow_dir = history_sku_dir / ".workflow"
+            workflow_dir.mkdir(exist_ok=True)
+            run_dir = workflow_dir / version
+            try:
+                run_dir.mkdir(exist_ok=False)
+            except FileExistsError:
+                continue
+            return run_dir
+        raise FileExistsError("无法排他式分配新版本号")
+
     def load(self, run_dir: Path) -> RunRecord:
-        with (run_dir / _RECORD_NAME).open("r", encoding="utf-8") as stream:
+        with _record_path(run_dir).open("r", encoding="utf-8") as stream:
             payload = json.load(stream)
 
         return RunRecord(
@@ -110,7 +168,7 @@ class TaskStore:
             if value is not None:
                 setattr(record, name, value)
 
-        _atomic_json(run_dir / _RECORD_NAME, self._payload(record))
+        _atomic_json(_record_path(run_dir), self._payload(record))
         return record
 
     @staticmethod

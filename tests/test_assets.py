@@ -75,6 +75,16 @@ def test_scan_rejects_fewer_than_two_images(project, make_image):
         scan_sku_images(project, "KF1")
 
 
+def test_legacy_image_scan_ignores_bound_video_media(project, make_image):
+    make_image(sku_dir(project) / "01正面.jpg")
+    make_image(sku_dir(project) / "02背面.jpg")
+    (sku_dir(project) / "03动作参考.mp4").write_bytes(b"video fixture")
+
+    assets = scan_sku_images(project, "KF1")
+
+    assert {asset.path.name for asset in assets} == {"01正面.jpg", "02背面.jpg"}
+
+
 def test_scan_rejects_multiple_front_images(project, make_image):
     make_image(sku_dir(project) / "01正面.jpg")
     make_image(sku_dir(project) / "02正面细节.jpg")
@@ -145,6 +155,45 @@ def test_current_sku_preflight_classifies_only_local_files_and_marks_ambiguous_n
     assert [Path(item).name for item in classified["unrelated"]] == ["说明.txt"]
     assert [Path(item).name for item in classified["needs_review"]] == ["未命名.jpg"]
     assert len(classified["unrelated"]) == 1
+
+
+def test_current_sku_classifier_checks_media_type_before_filename_role(tmp_path):
+    from kling_workflow.assets import classify_current_sku_files
+
+    folder = tmp_path / "KF1"
+    folder.mkdir()
+    (folder / "正面说明.txt").write_text("notes", encoding="utf-8")
+    (folder / "正面.mp4").write_bytes(b"video")
+    (folder / "背面.mov").write_bytes(b"video")
+
+    classified = classify_current_sku_files(folder)
+
+    assert [path.name for path in classified["unrelated"]] == ["正面说明.txt"]
+    assert [path.name for path in classified["needs_review"]] == ["正面.mp4", "背面.mov"]
+    assert not classified["garment_front"]
+    assert not classified["garment_back"]
+
+
+def test_readonly_integration_on_formal_materials_directory():
+    root = Path(__file__).resolve().parents[1]
+    sku = "JF95496780"
+    folder = root / "01_素材库" / sku
+    if not folder.is_dir():
+        pytest.skip("formal project sample is not present in this checkout")
+
+    before = {
+        item.name: (item.stat().st_size, item.stat().st_mtime_ns)
+        for item in folder.iterdir() if item.is_file()
+    }
+    materials = scan_project_materials(ProjectPaths(root), sku)
+    after = {
+        item.name: (item.stat().st_size, item.stat().st_mtime_ns)
+        for item in folder.iterdir() if item.is_file()
+    }
+
+    assert before == after
+    assert len(materials.images) >= 2
+    assert [path.name for path in materials.action_videos] == [f"{sku}_动作参考_01.mp4"]
 
 
 def test_scan_and_prepare_accept_jpeg_suffix_with_real_mpo_container(tmp_path):

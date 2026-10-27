@@ -53,6 +53,8 @@ _KNOWN_COMMANDS = frozenset(
         "register-external-task",
         "complete-external-task",
         "save-prompt",
+        "record-role-step",
+        "verify-no-watermark",
         "credential-status",
         "credential-set",
         "check-connection",
@@ -270,6 +272,7 @@ def _build_parser() -> argparse.ArgumentParser:
     external.add_argument("--external-task-id", required=True)
     external.add_argument("--provider", choices=("mcp", "api"), required=True)
     external.add_argument("--confirm-paid-request", action="store_true", required=True)
+    external.add_argument("--watermark-enabled", choices=("false",), required=True)
 
     external_result = sub.add_parser("complete-external-task", add_help=False)
     external_result.add_argument("--sku", required=True)
@@ -281,6 +284,19 @@ def _build_parser() -> argparse.ArgumentParser:
     save.add_argument("--run", type=Path, required=True)
     save.add_argument("--analysis", type=Path, required=True)
     save.add_argument("--shots", type=Path, required=True)
+
+    role_step = sub.add_parser("record-role-step", add_help=False)
+    role_step.add_argument("--sku", required=True)
+    role_step.add_argument("--version", required=True)
+    role_step.add_argument("--model", choices=("Luna", "Sol", "Web", "local"), required=True)
+    role_step.add_argument("--role", choices=("initial_draft", "review", "source_lookup", "query", "download"), required=True)
+    role_step.add_argument("--reason", required=True)
+    role_step.add_argument("--result", required=True)
+    role_step.add_argument("--evidence", default="")
+
+    watermark_review = sub.add_parser("verify-no-watermark", add_help=False)
+    watermark_review.add_argument("--run", type=Path, required=True)
+    watermark_review.add_argument("--evidence", required=True)
 
     sub.add_parser("credential-status", add_help=False)
     sub.add_parser("credential-set", add_help=False)
@@ -412,7 +428,9 @@ def _start_processing_log(root: Path, argv: tuple[str, ...]) -> ProcessingLog:
         root,
         command=command,
         sku=_safe_arg_value(argv, "--sku", re.compile(r"^[A-Za-z0-9_-]{1,64}$")),
-        version=_safe_arg_value(argv, "--version", re.compile(r"^v[0-9]{3,6}$")),
+        version=_safe_arg_value(
+            argv, "--version", re.compile(r"^(?:v[0-9]{3,6}|[0-9]{8}-[0-9]{6})$")
+        ),
         network_mode=network_mode,
         paid_authorization_present=(
             command in paid_commands and "--confirm-paid-request" in argv
@@ -542,6 +560,7 @@ def _dispatch(
             external_task_id=args.external_task_id,
             provider=args.provider,
             paid_confirmation=True,
+            watermark_enabled=False,
         )
         return _run_record_result(record)
 
@@ -582,6 +601,19 @@ def _dispatch(
         workflow = _make_workflow(root, processing_log=processing_log)
         record = workflow.save_prompt(args.run, analysis, shots)
         return _run_record_result(record)
+
+    if command == "record-role-step":
+        workflow = _make_workflow(root, processing_log=processing_log)
+        event = workflow.record_role_step(
+            sku=args.sku, version=args.version, model=args.model, role=args.role,
+            reason=args.reason, result=args.result, evidence=args.evidence,
+        )
+        return {"ok": True, "role_event": event}
+
+    if command == "verify-no-watermark":
+        workflow = _make_workflow(root, processing_log=processing_log)
+        review = workflow.verify_no_watermark(args.run, evidence=args.evidence)
+        return {"ok": True, "watermark_review": review}
 
     if command == "check-connection":
         store = _make_credential_store()

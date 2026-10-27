@@ -195,7 +195,9 @@ class Workflow:
                 raise WorkflowError(_safe_text(str(exc)) or "款号素材检查失败") from None
             assets = project_materials.images
             video_source = sku_source
-            video_paths = list(project_materials.action_videos)
+            action_video_paths = list(project_materials.action_videos)
+            scene_video_paths = list(project_materials.scene_videos)
+            video_paths = [*action_video_paths, *scene_video_paths]
             if reference_group is not None:
                 reference_files = reference_group_record["reference_files"]
                 selected_images = {
@@ -203,21 +205,24 @@ class Workflow:
                     for role in ("主参考图", "服装细节参考", "场景参考")
                     for name in reference_files[role]
                 }
-                selected_videos = set(reference_files["动作参考视频"])
+                selected_videos = set(reference_files["动作参考视频"]) | set(
+                    reference_files["场景参考"]
+                ) & {path.name for path in scene_video_paths}
                 assets = tuple(image for image in assets if image.path.name in selected_images)
                 video_paths = [path for path in video_paths if path.name in selected_videos]
         else:
             if reference_group is not None:
                 raise WorkflowError("参考组清单只适用于 01_素材库 款号目录")
             sku_source = self.paths.root / "02款号参考图" / sku
-            video_source = self.paths.root / "01效果参考视频"
+            video_source = sku_source
             self._require_safe_source_directory(sku_source, "款号参考图")
-            self._require_safe_source_directory(video_source, "效果参考视频")
             self._check_source_children(sku_source)
             assets = scan_sku_images(self.paths, sku)
             video_paths = self._reference_videos(video_source)
             if not video_paths:
-                raise WorkflowError("效果参考视频目录中没有 MP4 或 MOV 文件")
+                raise WorkflowError("当前款号目录缺少明确绑定的动作参考视频；拒绝读取共享效果视频目录")
+            action_video_paths = list(video_paths)
+            scene_video_paths = []
         modification_source = None
         if from_version is not None:
             if project_materials is None:
@@ -252,10 +257,15 @@ class Workflow:
                     manifest = self.video_analyzer(video_paths, run_dir)
                 if not isinstance(manifest, AnalysisManifest):
                     raise WorkflowError("参考视频分析器返回的数据结构无效")
-                self._verify_video_manifest(manifest.to_dict(), video_snapshot, video_source)
+                manifest_value = self._video_manifest_with_roles(
+                    manifest, action_video_paths, scene_video_paths
+                )
+                self._verify_video_manifest(manifest_value, video_snapshot, video_source)
             else:
                 manifest = AnalysisManifest([])
+                manifest_value = manifest.to_dict()
             payload = self._prepared_payload(prepared, manifest)
+            payload["video_manifest"] = manifest_value
             if project_materials is not None:
                 payload["project_request_text"] = project_materials.request_text
                 payload["review_standard"] = project_materials.review_standard
@@ -266,7 +276,8 @@ class Workflow:
                     "stage": "analysis",
                     "element_fingerprint": element_fingerprint(prepared),
                     "prepared": self._prepared_record(prepared),
-                    "video_manifest": manifest.to_dict(),
+                    "video_manifest": manifest_value,
+                    "source_layout": "gemini" if project_materials is not None else "legacy_sku",
                     "shots": None,
                     "analysis": None,
                 }
@@ -356,8 +367,10 @@ class Workflow:
         if (
             not isinstance(report, Mapping)
             or report.get("validated") is not True
+            or report.get("watermark_verification") != "verified_no_watermark"
             or not isinstance(transaction, Mapping)
             or transaction.get("status") != "published"
+            or transaction.get("watermark_enabled") is not False
         ):
             raise WorkflowError("生成校验 SHA-256 记录缺失或无效")
         expected_sha = report.get("sha256")
@@ -498,12 +511,27 @@ class Workflow:
                 raise WorkflowError("现有分析记录不符合初始状态，不会覆盖")
 
             next_metadata = dict(metadata)
+            draft_event = {
+                "model": "Luna",
+                "role": "initial_draft",
+                "reason": "记录当前款号已保存的初稿",
+                "result": "draft_saved",
+                "evidence": "当前提示词 SHA-256",
+                "recorded_at": self._now_iso(),
+                "sku": run.sku,
+                "version": run_path.name,
+                "prompt_sha256": digest,
+            }
+            prior_events = next_metadata.get("role_events", [])
+            if not isinstance(prior_events, list):
+                raise WorkflowError("职责日志状态损坏，拒绝保存提示词")
             next_metadata.update(
                 {
                     "stage": "waiting_approval",
                     "analysis": parsed_analysis,
                     "shots": shots_payload,
                     "prompt_sha256": digest,
+                    "role_events": [*prior_events, draft_event],
                 }
             )
             # Validate the complete transaction before publishing any file.
@@ -513,6 +541,16 @@ class Workflow:
             self._write_exclusive(run_path / _ANALYSIS_NAME, analysis_payload)
             self._write_exclusive(run_path / _PROMPT_NAME, prompt_payload)
             self._write_metadata(run_path, next_metadata)
+            if self.processing_log is not None:
+                recorder = getattr(self.processing_log, "record_step", None)
+                if callable(recorder):
+                    recorder(
+                        model="Luna", role="initial_draft",
+                        reason=draft_event["reason"], result=draft_event["result"],
+                        evidence=draft_event["evidence"], sku=run.sku,
+                        version=run_path.name if re.fullmatch(r"v\d{3,6}", run_path.name) else None,
+                        prompt_sha256=digest,
+                    )
             return self._update_run(
                 run_path,
                 status=TaskStatus.WAITING_APPROVAL,
@@ -550,6 +588,8 @@ class Workflow:
             "modification_feedback",
             "source_video_sha256",
             "source_feedback_sha256",
+            "role_events",
+            "sol_review",
         }
         if not expected_keys.issubset(metadata) or not (set(metadata) - expected_keys) <= optional_keys:
             return False
@@ -599,6 +639,7 @@ class Workflow:
             ):
                 raise ApprovalError("提示词版本不一致，请重新显示并确认")
             self._verify_saved_prompt(run, metadata)
+            self._require_persisted_sol_review(run, metadata)
             prepared = self._prepare_current_assets(run, metadata)
             self._verify_reference_video_sources(metadata)
             self._read_credentials_if_configured()
@@ -654,6 +695,164 @@ class Workflow:
             except Exception as exc:
                 raise WorkflowError(f"工作流处理中断（{type(exc).__name__}）；任务可继续查询") from None
 
+    def record_role_step(
+        self,
+        *,
+        sku: str,
+        version: str,
+        model: str,
+        role: str,
+        reason: str,
+        result: str,
+        evidence: str = "",
+    ) -> dict[str, object]:
+        """Persist bounded role evidence against the current SKU/version/prompt."""
+        if model not in {"Luna", "Sol", "Web", "local"} or role not in {
+            "initial_draft", "review", "source_lookup", "query", "download"
+        }:
+            raise WorkflowError("处理职责无效")
+        expected_roles = {
+            "Luna": "initial_draft", "Sol": "review", "Web": "source_lookup"
+        }
+        if model in expected_roles and role != expected_roles[model]:
+            raise WorkflowError("模型与处理职责不匹配")
+        if model == "local" and role not in {"query", "download"}:
+            raise WorkflowError("本地程序职责只允许 query 或 download")
+        for value in (reason, result, evidence):
+            if not isinstance(value, str) or len(value) > 240 or _find_sensitive(value):
+                raise WorkflowError("职责日志包含无效或敏感内容")
+        if not reason.strip() or not result.strip():
+            raise WorkflowError("职责日志必须包含原因和结果")
+        if role == "review" and result not in {"approved", "changes_required"}:
+            raise WorkflowError("Sol 审核结果必须是 approved 或 changes_required")
+        run_dir = self._find_unique_waiting_run(sku)
+        with _locked(run_dir / ".workflow.lock"):
+            run = self._load_run(run_dir)
+            metadata = self._read_metadata(run_dir)
+            if run.sku != sku or run_dir.name != version:
+                raise WorkflowError("款号或版本与当前待确认任务不匹配")
+            if run.status is not TaskStatus.WAITING_APPROVAL:
+                raise WorkflowError("只有已保存提示词的当前版本可以记录职责结果")
+            prompt_digest = run.prompt_sha256
+            if not isinstance(prompt_digest, str) or metadata.get("prompt_sha256") != prompt_digest:
+                raise WorkflowError("当前提示词 SHA 缺失，不能记录职责结果")
+            events = metadata.get("role_events", [])
+            if not isinstance(events, list):
+                raise WorkflowError("职责日志状态损坏，拒绝更新")
+            if role == "review" and any(
+                isinstance(event, Mapping)
+                and event.get("model") == "Sol"
+                and event.get("role") == "review"
+                for event in events
+            ):
+                raise WorkflowError("当前款号版本的 Sol 最终审核只允许一次")
+            event = {
+                "model": model,
+                "role": role,
+                "reason": reason.strip(),
+                "result": result.strip(),
+                "evidence": evidence.strip(),
+                "recorded_at": self._now_iso(),
+                "sku": sku,
+                "version": version,
+                "prompt_sha256": prompt_digest,
+            }
+            updated = dict(metadata)
+            updated["role_events"] = [*events, event]
+            if role == "review":
+                updated["sol_review"] = {
+                    "status": result,
+                    "sku": sku,
+                    "version": version,
+                    "prompt_sha256": prompt_digest,
+                    "recorded_at": event["recorded_at"],
+                }
+            self._write_metadata(run_dir, updated)
+            if self.processing_log is not None:
+                recorder = getattr(self.processing_log, "record_step", None)
+                if callable(recorder):
+                    recorder(
+                        model=model, role=role, reason=reason.strip(), result=result.strip(),
+                        evidence=evidence.strip(), sku=sku, version=version,
+                        prompt_sha256=prompt_digest,
+                    )
+            return event
+
+    def verify_no_watermark(self, run_dir: str | Path, *, evidence: str) -> dict[str, object]:
+        """Persist explicit human frame-by-frame watermark review for a downloaded candidate."""
+        run_path = self._assert_safe_run_dir(Path(run_dir))
+        if not isinstance(evidence, str) or not evidence.strip() or len(evidence) > 240 or _find_sensitive(evidence):
+            raise WorkflowError("人工水印复核证据无效")
+        with _locked(run_path / ".workflow.lock"):
+            run = self._load_run(run_path)
+            metadata = self._read_metadata(run_path)
+            transaction = metadata.get("download_transaction")
+            if not isinstance(transaction, Mapping) or transaction.get("status") != "downloaded":
+                raise WorkflowError("没有等待水印人工复核的下载候选")
+            if transaction.get("watermark_enabled") is not False:
+                raise WorkflowError("服务端未明确标记无水印，不能进行完成复核")
+            if (
+                transaction.get("video_task_id") != run.video_task_id
+                or transaction.get("video_external_id") != run.video_external_id
+            ):
+                raise WorkflowError("水印复核候选与当前版本任务编号不匹配")
+            if isinstance(metadata.get("watermark_review"), Mapping):
+                raise WorkflowError("当前候选已有水印复核记录；禁止覆盖审核状态")
+            candidate, _final = self._download_paths(run_path, run.sku, transaction)
+            self._assert_owned_download_file(candidate, run_path, transaction)
+            review = {
+                "status": "verified_no_watermark",
+                "sku": run.sku,
+                "version": run_path.name,
+                "candidate_sha256": _sha256_file_stable(candidate),
+                "video_task_id": transaction.get("video_task_id"),
+                "video_external_id": transaction.get("video_external_id"),
+                "evidence": evidence.strip(),
+                "recorded_at": self._now_iso(),
+                "review_type": "human_visual_review",
+            }
+            updated = dict(metadata)
+            updated["watermark_review"] = review
+            events = updated.get("role_events", [])
+            if not isinstance(events, list):
+                raise WorkflowError("职责日志状态损坏，拒绝写入水印复核")
+            updated["role_events"] = [
+                *events,
+                {
+                    "model": "local", "role": "download",
+                    "reason": "保存人工水印复核状态",
+                    "result": "verified_no_watermark", "evidence": evidence.strip(),
+                    "recorded_at": review["recorded_at"], "sku": run.sku,
+                    "version": run_path.name, "prompt_sha256": run.prompt_sha256,
+                },
+            ]
+            self._write_metadata(run_path, updated)
+            if self.processing_log is not None:
+                recorder = getattr(self.processing_log, "record_step", None)
+                if callable(recorder):
+                    recorder(
+                        model="local", role="download",
+                        reason="保存人工水印复核状态",
+                        result="verified_no_watermark", evidence="当前候选 SHA-256 已绑定",
+                        sku=run.sku,
+                        version=run_path.name if re.fullmatch(r"v\d{3,6}", run_path.name) else None,
+                        prompt_sha256=run.prompt_sha256,
+                    )
+            return review
+
+    @staticmethod
+    def _require_persisted_sol_review(run: RunRecord, metadata: Mapping[str, object]) -> None:
+        review = metadata.get("sol_review")
+        if (
+            not isinstance(review, Mapping)
+            or review.get("status") != "approved"
+            or review.get("sku") != run.sku
+            or review.get("version") != run.run_dir.name
+            or review.get("prompt_sha256") != run.prompt_sha256
+            or not isinstance(review.get("recorded_at"), str)
+        ):
+            raise ApprovalError("缺少绑定当前款号、版本和提示词 SHA 的 Sol 最终审核记录")
+
     def register_external_task(
         self,
         *,
@@ -664,10 +863,13 @@ class Workflow:
         external_task_id: str,
         paid_confirmation: bool,
         provider: str = "mcp",
+        watermark_enabled: bool | None = None,
     ) -> RunRecord:
         """Record an already-authorized MCP/API task without storing URLs or tokens."""
         if paid_confirmation is not True:
             raise ApprovalError("登记外部付费任务需要本轮明确的开始生成授权")
+        if watermark_enabled is not False:
+            raise WorkflowError("外部任务必须提供服务端明确 watermark_enabled=False 证据")
         try:
             _validate_sku_segment(sku)
         except (TypeError, ValueError):
@@ -713,6 +915,7 @@ class Workflow:
             ):
                 raise ApprovalError("外部任务提示词 SHA 与已确认版本不一致")
             self._verify_saved_prompt(run, metadata)
+            self._require_persisted_sol_review(run, metadata)
             if run.video_task_id or run.video_external_id:
                 raise WorkflowError("该版本已有视频任务编号，禁止重复创建外部任务")
             metadata.update(
@@ -723,6 +926,7 @@ class Workflow:
                     "video_external_id": safe_external,
                     "external_task_registered_at": self._now_iso(),
                     "paid_confirmation_recorded": True,
+                    "watermark_enabled": False,
                 }
             )
             self._write_metadata(run_dir, metadata)
@@ -773,8 +977,9 @@ class Workflow:
                 or metadata.get("video_task_id") != safe_task
                 or run.video_task_id != safe_task
                 or metadata.get("video_external_id") != run.video_external_id
+                or metadata.get("watermark_enabled") is not False
             ):
-                raise WorkflowError("本地版本与外部任务登记不匹配，拒绝导入")
+                raise WorkflowError("本地版本与外部任务登记或无水印元数据不匹配，拒绝导入")
             expected_sha = run.prompt_sha256
             if (
                 not isinstance(expected_sha, str)
@@ -828,6 +1033,7 @@ class Workflow:
                 "planned_final": final.name,
                 "video_task_id": safe_task,
                 "video_external_id": run.video_external_id,
+                "watermark_enabled": False,
                 "size_bytes": source_size,
                 "sha256": source_digest,
                 "file_identity": {
@@ -839,7 +1045,20 @@ class Workflow:
             metadata.update({"stage": "downloaded", "download_transaction": transaction})
             self._write_metadata(run_dir, metadata)
             try:
-                validation = self._validate_video(candidate)
+                manual_watermark_review = metadata.get("watermark_review")
+                manual_watermark_verified = (
+                    transaction.get("watermark_enabled") is False
+                    and isinstance(manual_watermark_review, Mapping)
+                    and manual_watermark_review.get("status") == "verified_no_watermark"
+                    and manual_watermark_review.get("sku") == run.sku
+                    and manual_watermark_review.get("version") == run.run_dir.name
+                    and manual_watermark_review.get("candidate_sha256") == transaction.get("sha256")
+                    and manual_watermark_review.get("video_task_id") == transaction.get("video_task_id")
+                    and manual_watermark_review.get("video_external_id") == transaction.get("video_external_id")
+                )
+                validation = self._validate_video(
+                    candidate, watermark_verified=manual_watermark_verified
+                )
             except WorkflowError:
                 metadata.update(
                     {
@@ -852,6 +1071,7 @@ class Workflow:
                 raise
             report: dict[str, object] = {
                 "validated": True,
+                "watermark_verification": "verified_no_watermark",
                 "candidate": candidate.name,
                 "size_bytes": source_size,
                 "sha256": source_digest,
@@ -1201,6 +1421,7 @@ class Workflow:
                 "planned_final": final.name,
                 "video_task_id": task_id,
                 "video_external_id": external_id,
+                "watermark_enabled": remote.watermark_enabled,
             }
             metadata.update({"stage": "download_planned", "download_transaction": transaction})
             self._write_metadata(run_dir, metadata)
@@ -1234,6 +1455,7 @@ class Workflow:
                     continue
                 except Exception:
                     self._record_processing_step(
+                        run=run,
                         role="download",
                         reason="记录本地任务结果下载异常",
                         result="下载失败",
@@ -1271,7 +1493,20 @@ class Workflow:
             if final.exists():
                 raise WorkflowError("校验前正式视频文件已存在且不属于本次任务；已保留")
             try:
-                validation = self._validate_video(candidate)
+                manual_watermark_review = metadata.get("watermark_review")
+                manual_watermark_verified = (
+                    transaction.get("watermark_enabled") is False
+                    and isinstance(manual_watermark_review, Mapping)
+                    and manual_watermark_review.get("status") == "verified_no_watermark"
+                    and manual_watermark_review.get("sku") == run.sku
+                    and manual_watermark_review.get("version") == run.run_dir.name
+                    and manual_watermark_review.get("candidate_sha256") == transaction.get("sha256")
+                    and manual_watermark_review.get("video_task_id") == transaction.get("video_task_id")
+                    and manual_watermark_review.get("video_external_id") == transaction.get("video_external_id")
+                )
+                validation = self._validate_video(
+                    candidate, watermark_verified=manual_watermark_verified
+                )
             except WorkflowError:
                 metadata.update(
                     {
@@ -1282,6 +1517,7 @@ class Workflow:
                 )
                 self._write_metadata(run_dir, metadata)
                 self._record_processing_step(
+                    run=run,
                     role="download",
                     reason="记录下载后本地视频校验异常",
                     result="校验失败",
@@ -1290,6 +1526,7 @@ class Workflow:
                 )
                 raise
             self._record_processing_step(
+                run=run,
                 role="download",
                 reason="记录下载后本地视频校验结果",
                 result="校验通过",
@@ -1298,6 +1535,7 @@ class Workflow:
             self._assert_owned_download_file(candidate, run_dir, transaction)
             report = {
                 "validated": True,
+                "watermark_verification": "verified_no_watermark",
                 "candidate": candidate.name,
                 "size_bytes": transaction["size_bytes"],
                 "sha256": transaction["sha256"],
@@ -1580,6 +1818,8 @@ class Workflow:
             raise WorkflowError("下载事务与本地视频 task_id 不一致，禁止认领")
         if transaction.get("video_external_id") != run.video_external_id:
             raise WorkflowError("下载事务与本地 video external_task_id 不一致，禁止认领")
+        if remote.watermark_enabled is not False or transaction.get("watermark_enabled") is not False:
+            raise WorkflowError("缺少服务端明确无水印状态；下载事务保持未完成")
 
     def _assert_owned_download_file(
         self,
@@ -1612,7 +1852,7 @@ class Workflow:
             os.link(candidate, final)
             candidate.unlink()
 
-    def _validate_video(self, path: Path) -> object:
+    def _validate_video(self, path: Path, *, watermark_verified: bool = False) -> object:
         if self.validator is None:
             raise WorkflowError("等待真实视频校验器；未通过真实视频校验，候选文件已保留")
         try:
@@ -1651,6 +1891,13 @@ class Workflow:
                 raise WorkflowError("未通过真实视频校验；候选文件已保留，可在校验器可用后续查")
             if report.get("watermark_detected") is True:
                 raise WorkflowError("下载视频检测到右下角可灵 AI 水印；候选文件已保留，禁止登记完成")
+            if (
+                report.get("watermark_verification") != "verified_no_watermark"
+                and watermark_verified is not True
+            ):
+                raise WorkflowError(
+                    "水印验证状态未知或验证器不支持；人工复核待处理，候选文件已保留"
+                )
             if any(not isinstance(error, str) for error in errors):
                 raise WorkflowError("等待真实视频校验：错误列表结构无效，候选文件已保留")
             _assert_no_sensitive_content(report)
@@ -1659,6 +1906,7 @@ class Workflow:
             safe_report = _json_safe_value(report)
             if not isinstance(safe_report, dict):
                 raise WorkflowError("等待真实视频校验：校验报告结构无效，候选文件已保留")
+            safe_report["watermark_verification"] = "verified_no_watermark"
             return safe_report
         except WorkflowError:
             raise
@@ -1680,6 +1928,7 @@ class Workflow:
                     "可灵未找到该 external_task_id；为避免重复付费，请人工处理，不会再次提交"
                 ) from None
             self._record_processing_step(
+                run=run,
                 role="query",
                 reason="查询本地外部任务编号状态",
                 result="查询失败",
@@ -1691,6 +1940,7 @@ class Workflow:
         if result.external_task_id != external_id:
             raise WorkflowError("可灵视频查询编号与本地 external_task_id 不一致，已停止恢复")
         self._record_processing_step(
+            run=run,
             role="query",
             reason="通过本地外部任务编号查询视频状态",
             result=result.status,
@@ -1703,6 +1953,7 @@ class Workflow:
             remote = self._client().query_video(task_id=task_id)
         except Exception:
             self._record_processing_step(
+                run=run,
                 role="query",
                 reason="查询本地任务编号状态",
                 result="查询失败",
@@ -1712,6 +1963,7 @@ class Workflow:
             raise WorkflowError("无法安全查询可灵视频任务；保留本地状态供后续续查") from None
         result = self._as_video(remote)
         self._record_processing_step(
+            run=run,
             role="query",
             reason="通过本地任务编号查询视频状态",
             result=result.status,
@@ -1927,21 +2179,51 @@ class Workflow:
             manifest = metadata.get("video_manifest")
             if not isinstance(manifest, Mapping):
                 raise WorkflowError("参考视频分析记录缺失，请重新离线分析并确认")
+            selected_videos = [*materials.action_videos, *materials.scene_videos]
+            action_rows = [
+                row for row in manifest.get("videos", [])
+                if isinstance(row, Mapping) and row.get("role", "action_reference") == "action_reference"
+            ] if isinstance(manifest.get("videos"), list) else []
             if not materials.action_videos:
                 rows = manifest.get("videos")
                 if rows not in ([], None):
                     raise WorkflowError("动作参考视频集合发生变化，请重新离线分析并确认")
                 return
             snapshot = self._snapshot_reference_videos(
-                materials.folder, materials.action_videos
+                materials.folder, selected_videos
             )
             self._verify_video_manifest(manifest, snapshot, materials.folder)
             return
-        source = self.paths.root / "01效果参考视频"
-        snapshot = self._snapshot_reference_videos(source)
+        source = self.paths.root / "02款号参考图" / str(metadata.get("sku", ""))
         manifest = metadata.get("video_manifest")
         if not isinstance(manifest, Mapping):
             raise WorkflowError("参考视频分析记录缺失，请重新离线分析并确认")
+        if not source.is_dir():
+            raise WorkflowError("当前款号参考目录缺失；拒绝读取共享效果参考视频目录")
+        rows = manifest.get("videos")
+        if not isinstance(rows, list) or not rows:
+            raise WorkflowError("显式绑定的当前款号动作视频清单缺失")
+        bound: list[Path] = []
+        for row in rows:
+            if not isinstance(row, Mapping) or row.get("role") != "action_reference":
+                raise WorkflowError("旧目录布局只接受显式绑定的当前款号动作视频")
+            path = Path(str(row.get("path", "")))
+            if path.is_absolute():
+                try:
+                    path = path.resolve(strict=True)
+                    path.relative_to(source.resolve(strict=True))
+                except (OSError, ValueError):
+                    raise WorkflowError("动作参考视频超出当前款号目录") from None
+            else:
+                if not path.parts or any(part in {"", ".", ".."} for part in path.parts):
+                    raise WorkflowError("动作参考视频相对路径无效")
+                path = source / path
+            bound.append(path)
+        if {path.resolve() for path in self._reference_videos(source)} != {
+            path.resolve() for path in bound
+        }:
+            raise WorkflowError("当前款号显式绑定的视频集合发生变化，请重新离线分析")
+        snapshot = self._snapshot_reference_videos(source, bound)
         self._verify_video_manifest(manifest, snapshot, source)
 
     def _load_modification_source(self, sku: str, version: str) -> dict[str, object]:
@@ -2162,6 +2444,31 @@ class Workflow:
             "video_manifest": manifest.to_dict(),
         }
 
+    @staticmethod
+    def _video_manifest_with_roles(
+        manifest: AnalysisManifest,
+        action_paths: Sequence[Path],
+        scene_paths: Sequence[Path],
+    ) -> dict[str, object]:
+        roles = {path.resolve(): "action_reference" for path in action_paths}
+        roles.update({path.resolve(): "scene_reference" for path in scene_paths})
+        value = manifest.to_dict()
+        rows = value.get("videos")
+        if not isinstance(rows, list):
+            raise WorkflowError("参考视频清单结构无效")
+        for row in rows:
+            if not isinstance(row, dict):
+                raise WorkflowError("参考视频清单行无效")
+            try:
+                path = Path(str(row.get("path"))).resolve(strict=True)
+            except OSError:
+                raise WorkflowError("参考视频清单路径无效") from None
+            role = roles.get(path)
+            if role is None:
+                raise WorkflowError("参考视频未绑定到当前款号的动作或场景角色")
+            row["role"] = role
+        return value
+
     def _select_reference_group(
         self, manifest_path: Path, sku: str, materials: object
     ) -> tuple[dict[str, object], str]:
@@ -2239,9 +2546,11 @@ class Workflow:
         images = getattr(materials, "images", ())
         action_reference_images = getattr(materials, "action_reference_images", ())
         videos = getattr(materials, "action_videos", ())
+        scene_videos = getattr(materials, "scene_videos", ())
         image_by_name = {image.path.name: image for image in images}
         action_image_by_name = {image.path.name: image for image in action_reference_images}
-        video_by_name = {path.name: path for path in videos}
+        video_by_name = {path.name: path for path in (*videos, *scene_videos)}
+        scene_video_by_name = {path.name: path for path in scene_videos}
         expected_roles_by_name: dict[str, str] = {}
         for role in ("主参考图", "服装细节参考", "场景参考", "动作参考图"):
             for name in normalized[role]:
@@ -2268,6 +2577,8 @@ class Workflow:
                 if image is None:
                     raise WorkflowError(f"参考组动作参考图不在正式映射中：{name}")
                 path = image.path
+            elif role == "场景参考" and name in scene_video_by_name:
+                path = scene_video_by_name[name]
             else:
                 image = image_by_name.get(name)
                 if image is None:
@@ -2334,12 +2645,22 @@ class Workflow:
             float(video["duration_seconds"])
             for video in videos
             if isinstance(video, Mapping)
+            and video.get("role", "action_reference") == "action_reference"
             and isinstance(video.get("duration_seconds"), (int, float))
             and not isinstance(video.get("duration_seconds"), bool)
             and math.isfinite(float(video["duration_seconds"]))
             and video["duration_seconds"] > 0
         ]
-        return max(durations) if durations else None
+        if not durations:
+            return None
+        if any(
+            not math.isclose(duration, durations[0], rel_tol=0, abs_tol=1e-9)
+            for duration in durations[1:]
+        ):
+            raise WorkflowError(
+                "多个动作参考视频时长冲突，当前版本进入待处理；请先明确选择单一动作参考"
+            )
+        return durations[0]
 
     @staticmethod
     def _report_matches_aspect_ratio(report: Mapping[str, object], expected: float) -> bool:
@@ -2754,6 +3075,7 @@ class Workflow:
     def _record_processing_step(
         self,
         *,
+        run: RunRecord,
         role: str,
         reason: str,
         result: str,
@@ -2771,6 +3093,9 @@ class Workflow:
                 result=result,
                 evidence=evidence,
                 exception=exception,
+                sku=run.sku,
+                version=run.run_dir.name if re.fullmatch(r"v\d{3,6}", run.run_dir.name) else None,
+                prompt_sha256=run.prompt_sha256,
             )
         except Exception:
             raise WorkflowError("处理日志写入失败；本地任务已停止并保留当前状态") from None

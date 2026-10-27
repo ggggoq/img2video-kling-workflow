@@ -368,6 +368,7 @@ def test_external_task_cli_requires_current_confirmation_and_uses_offline_workfl
             "register-external-task", "--sku", "KF1", "--version", "v001",
             "--prompt-sha", "a" * 64, "--task-id", "mcp-task-1",
             "--external-task-id", "mcp-external-1", "--provider", "mcp",
+                "--watermark-enabled", "false",
             "--confirm-paid-request",
         ],
     )
@@ -383,6 +384,7 @@ def test_external_task_cli_requires_current_confirmation_and_uses_offline_workfl
                 "sku": "KF1", "version": "v001", "prompt_sha256": "a" * 64,
                 "task_id": "mcp-task-1", "external_task_id": "mcp-external-1",
                 "provider": "mcp", "paid_confirmation": True,
+                "watermark_enabled": False,
             }
         )
     ]

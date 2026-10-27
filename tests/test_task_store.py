@@ -20,6 +20,32 @@ def test_create_run_uses_sku_and_utc_timestamp(tmp_path):
     assert (run.run_dir / "任务记录.json").is_file()
 
 
+def test_gemini_layout_reserves_flat_history_record_and_sidecar_run(tmp_path):
+    (tmp_path / "01_素材库" / "KF123456").mkdir(parents=True)
+    store = TaskStore(ProjectPaths(tmp_path))
+
+    run = store.create_run("KF123456")
+
+    assert run.run_dir == tmp_path / "04_历史版本" / "KF123456" / ".workflow" / "v001"
+    assert (tmp_path / "04_历史版本" / "KF123456" / "v001.json").is_file()
+    assert not (tmp_path / "04_历史版本" / "KF123456" / "v001").exists()
+    assert (tmp_path / "02_待审核" / "KF123456").is_dir() is False
+
+
+def test_version_allocation_uses_numeric_order_across_v999_and_v1000(tmp_path):
+    sku_dir = tmp_path / "01_素材库" / "KF123456"
+    sku_dir.mkdir(parents=True)
+    history = tmp_path / "04_历史版本" / "KF123456"
+    (history / ".workflow" / "v999").mkdir(parents=True)
+    (history / "v1000.json").write_text("{}", encoding="utf-8")
+    store = TaskStore(ProjectPaths(tmp_path))
+
+    run = store.create_run("KF123456")
+
+    assert run.run_dir == history / ".workflow" / "v1001"
+    assert (history / "v1001.json").is_file()
+
+
 def test_create_run_fails_instead_of_reusing_existing_directory(tmp_path):
     store = TaskStore(ProjectPaths(tmp_path))
     now = datetime(2026, 10, 23, 9, 30, tzinfo=timezone.utc)

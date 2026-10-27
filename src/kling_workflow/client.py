@@ -303,6 +303,8 @@ class KlingClient:
         if not isinstance(payload, Mapping):
             raise KlingError("可灵视频请求内容必须是字段映射")
         body = dict(payload)
+        # The API contract has no speed setting; local policy is fixed to standard.
+        body.pop("local_generation_policy", None)
         external_task_id = body.get("external_task_id")
         _validate_external_id(external_task_id)
         response = self._request("POST", VIDEOS, json_body=body)

@@ -79,6 +79,7 @@ class FakeValidator:
             "errors": [],
             "duration_seconds": 8.0,
             "aspect_ratio": f"{expected_aspect_ratio:.8f}:1",
+            "watermark_verification": "verified_no_watermark",
         }
 
 
@@ -171,6 +172,7 @@ def project(tmp_path):
     sku_dir.mkdir(parents=True)
     Image.new("RGB", (600, 900), (30, 60, 90)).save(sku_dir / "01正面.jpg")
     Image.new("RGB", (600, 900), (90, 60, 30)).save(sku_dir / "02侧面.jpg")
+    (sku_dir / "reference.mp4").write_bytes(b"offline video fixture")
     (root / "01效果参考视频" / "reference.mp4").write_bytes(b"offline video fixture")
     paths = ProjectPaths(root)
     store = TaskStore(paths)
@@ -187,11 +189,11 @@ def project(tmp_path):
                 sha256=hashlib.sha256(Path(video_path).read_bytes()).hexdigest(),
                 backend_name="offline-fixture",
                 frame_count=2,
-                fps=1.0,
+                fps=0.2,
                 width=600,
                 height=900,
-                duration_seconds=2.0,
-                sample_timestamps=[0.0, 1.0],
+                duration_seconds=10.0,
+                sample_timestamps=[0.0, 5.0],
                 contact_sheet=Path(run_dir) / "contact-01.png",
             )
             for video_path in video_paths
@@ -274,7 +276,83 @@ def prepare_waiting(project):
         {"动作顺序": "正面站立后缓慢转向侧面", "机位": {"景别": "全身"}},
         valid_shots(),
     )
+    project.workflow.record_role_step(
+        sku="KF1", version=run_dir.name, model="Sol", role="review",
+        reason="独立审核已确认当前版本", result="approved", evidence="当前提示词 SHA",
+    )
     return run_dir
+
+
+def test_generate_requires_persisted_sol_review_bound_to_current_prompt(project):
+    run_dir = project.workflow.prepare("KF1")
+    project.client.attach_run(run_dir)
+    project.workflow.save_prompt(
+        run_dir, {"动作顺序": "正面站立"}, valid_shots()
+    )
+    run = project.store.load(run_dir)
+
+    with pytest.raises(ApprovalError, match="Sol 最终审核记录"):
+        project.workflow.generate("KF1", run.prompt_sha256, paid_confirmation=True)
+
+    assert project.client.create_element_calls == []
+    assert project.client.create_video_calls == []
+
+
+def test_persisted_sol_review_survives_rebuilt_workflow_and_cannot_repeat(project):
+    run_dir = project.workflow.prepare("KF1")
+    project.client.attach_run(run_dir)
+    project.workflow.save_prompt(run_dir, {"动作顺序": "正面站立"}, valid_shots())
+    run = project.store.load(run_dir)
+    project.workflow.record_role_step(
+        sku="KF1", version=run_dir.name, model="Sol", role="review",
+        reason="复核当前已保存提示词", result="approved", evidence="当前 SHA",
+    )
+
+    rebuilt = Workflow(project.paths, store=project.store, credential_store=project.creds,
+                       client=project.client, clock=project.clock, ids=FakeIds(),
+                       validator=project.workflow.validator)
+    with pytest.raises(WorkflowError, match="只允许一次"):
+        rebuilt.record_role_step(
+            sku="KF1", version=run_dir.name, model="Sol", role="review",
+            reason="再次审核", result="approved", evidence="当前 SHA",
+        )
+    assert project.store.load(run_dir).prompt_sha256 == run.prompt_sha256
+
+
+def test_legacy_prepare_never_scans_shared_reference_folder(project):
+    (project.root / "02款号参考图" / "KF1" / "reference.mp4").unlink()
+    with pytest.raises(WorkflowError, match="当前款号目录.*动作参考视频|显式绑定"):
+        project.workflow.prepare("KF1")
+
+
+def test_reference_duration_uses_only_selected_action_video_and_rejects_conflicts():
+    action_and_scene = {
+        "video_manifest": {"videos": [
+            {"role": "action_reference", "duration_seconds": 4.0},
+            {"role": "scene_reference", "duration_seconds": 12.0},
+        ]}
+    }
+    assert Workflow._reference_duration(action_and_scene) == 4.0
+
+    conflicting_actions = {
+        "video_manifest": {"videos": [
+            {"role": "action_reference", "duration_seconds": 4.0},
+            {"role": "action_reference", "duration_seconds": 5.0},
+        ]}
+    }
+    with pytest.raises(WorkflowError, match="动作参考视频时长冲突.*待处理"):
+        Workflow._reference_duration(conflicting_actions)
+
+
+def test_validator_without_explicit_watermark_verification_is_not_success(project, tmp_path):
+    path = tmp_path / "candidate.mp4"
+    path.write_bytes(b"candidate")
+    project.workflow.validator = lambda _path: {
+        "ok": True, "errors": [], "width": 600, "height": 900,
+    }
+
+    with pytest.raises(WorkflowError, match="水印验证状态.*人工复核待处理"):
+        project.workflow._validate_video(path)
 
 
 @pytest.mark.parametrize("boundary,element_posts,video_posts", PAID_REQUEST_CRASHES)
@@ -405,11 +483,11 @@ def test_save_prompt_persists_both_documents_and_the_exact_prompt_hash(project):
     project.client.attach_run(run_dir)
 
     run = project.workflow.save_prompt(
-        run_dir, {"动作顺序": "正面站立"}, valid_shots(9)
+    run_dir, {"动作顺序": "正面站立"}, valid_shots(10)
     )
 
     prompt = (run_dir / "可灵提示词.md").read_text(encoding="utf-8")
-    assert "总时长：9 秒" in prompt
+    assert "总时长：10 秒" in prompt
     assert run.prompt_sha256
     assert project.store.load(run_dir).prompt_sha256 == run.prompt_sha256
     assert project.store.load(run_dir).status is TaskStatus.WAITING_APPROVAL
@@ -537,6 +615,10 @@ def test_approval_rejects_pending_video_replaced_after_generation(project):
     run = project.workflow.save_prompt(
         run_dir, reviewed_gemini_analysis(run_dir, {"动作时间轴": "正面站立"}), valid_shots()
     )
+    project.workflow.record_role_step(
+        sku="KF1", version=run_dir.name, model="Sol", role="review",
+        reason="复核保存后的提示词", result="approved", evidence=run.prompt_sha256,
+    )
     project.workflow.generate("KF1", run.prompt_sha256, paid_confirmation=True)
     pending = project.root / "02_待审核" / "KF1" / "v001.mp4"
     pending.write_bytes(b"tampered after generation")
@@ -615,6 +697,7 @@ def test_workflow_log_records_local_query_and_download_outcomes(project):
     ]
     assert result.status is TaskStatus.COMPLETED
     assert [(row["model"], row["role"]) for row in steps] == [
+        ("Luna", "initial_draft"), ("Sol", "review"),
         ("local", "query"), ("local", "download")
     ]
 
@@ -1179,6 +1262,7 @@ def test_validation_crash_resumes_with_get_and_existing_download_only(project):
             "errors": [],
             "duration_seconds": 8.0,
             "aspect_ratio": f"{expected_aspect_ratio:.8f}:1",
+            "watermark_verification": "verified_no_watermark",
         }
 
     project.workflow.validator = crash_once
@@ -1260,6 +1344,10 @@ def test_gemini_style_generation_publishes_only_to_pending_then_explicitly_appro
     )
     project.workflow.save_prompt(run_dir, analysis, [shot])
     prompt_sha = project.store.load(run_dir).prompt_sha256
+    project.workflow.record_role_step(
+        sku=sku, version=run_dir.name, model="Sol", role="review",
+        reason="复核保存后的提示词", result="approved", evidence=prompt_sha,
+    )
 
     completed = project.workflow.generate(sku, prompt_sha, paid_confirmation=True)
 
@@ -1306,6 +1394,10 @@ def test_external_mcp_task_uses_local_version_prompt_hash_and_pending_gate(proje
     saved = project.workflow.save_prompt(
         run_dir, reviewed_gemini_analysis(run_dir), valid_shots()
     )
+    project.workflow.record_role_step(
+        sku=sku, version=run_dir.name, model="Sol", role="review",
+        reason="复核保存后的提示词", result="approved", evidence=saved.prompt_sha256,
+    )
 
     registered = project.workflow.register_external_task(
         sku=sku,
@@ -1315,6 +1407,7 @@ def test_external_mcp_task_uses_local_version_prompt_hash_and_pending_gate(proje
         external_task_id="mcp-external-001",
         paid_confirmation=True,
         provider="mcp",
+        watermark_enabled=False,
     )
 
     assert registered.status is TaskStatus.VIDEO_PROCESSING
@@ -1420,8 +1513,8 @@ def test_sensitive_shots_are_rejected_before_any_markdown_publish(project, bad):
     before_metadata = (run_dir / "workflow.json").read_bytes()
 
     with pytest.raises(WorkflowError):
-        project.workflow.save_prompt(run_dir, {"动作": "站立"}, valid_shots(9)[:-1] + [
-            ShotPlan(1, 9, f"<<<element_1>>> 正面展示。{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX} {bad}")
+        project.workflow.save_prompt(run_dir, {"动作": "站立"}, valid_shots(10)[:-1] + [
+            ShotPlan(1, 10, f"<<<element_1>>> 正面展示。{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX} {bad}")
         ])
 
     assert not (run_dir / "动作分镜分析.md").exists()
@@ -1435,7 +1528,7 @@ def test_credential_named_analysis_fields_are_rejected_before_publish(project, f
     run_dir = project.workflow.prepare("KF1")
 
     with pytest.raises(WorkflowError):
-        project.workflow.save_prompt(run_dir, {"nested": [{field: "REVIEW_PLACEHOLDER"}]}, valid_shots(9))
+        project.workflow.save_prompt(run_dir, {"nested": [{field: "REVIEW_PLACEHOLDER"}]}, valid_shots(10))
 
     assert not list(run_dir.glob("*.md"))
     assert project.store.load(run_dir).status is TaskStatus.ANALYZING
@@ -1445,7 +1538,7 @@ def test_credential_named_analysis_fields_are_rejected_before_publish(project, f
 def test_save_prompt_recovers_after_each_persistent_write(project, monkeypatch, point):
     run_dir = project.workflow.prepare("KF1")
     analysis = {"动作顺序": "正面展示后转向侧面"}
-    shots = valid_shots(9)
+    shots = valid_shots(10)
     if point in {"analysis_markdown", "prompt_markdown"}:
         original_write = project.workflow._write_exclusive
 
@@ -1504,12 +1597,12 @@ def test_save_prompt_retry_refuses_conflicting_recovery_content(project, monkeyp
 
     monkeypatch.setattr(project.workflow, "_write_metadata", stop_after_metadata)
     with pytest.raises(SimulatedCrash):
-        project.workflow.save_prompt(run_dir, {"动作": "原始内容"}, valid_shots(9))
+        project.workflow.save_prompt(run_dir, {"动作": "原始内容"}, valid_shots(10))
     monkeypatch.undo()
     prompt_bytes = (run_dir / "可灵提示词.md").read_bytes()
 
     with pytest.raises(WorkflowError, match="内容冲突|不会覆盖"):
-        project.workflow.save_prompt(run_dir, {"动作": "不同内容"}, valid_shots(8))
+        project.workflow.save_prompt(run_dir, {"动作": "不同内容"}, valid_shots(10))
 
     assert (run_dir / "可灵提示词.md").read_bytes() == prompt_bytes
     assert project.store.load(run_dir).status is TaskStatus.ANALYZING
@@ -1518,7 +1611,7 @@ def test_save_prompt_retry_refuses_conflicting_recovery_content(project, monkeyp
 @pytest.mark.parametrize("change", ["content", "added", "deleted", "renamed"])
 def test_reference_video_set_and_hash_are_rechecked_before_credentials(project, change):
     run_dir = prepare_waiting(project)
-    video_dir = project.root / "01效果参考视频"
+    video_dir = project.root / "02款号参考图" / "KF1"
     source = video_dir / "reference.mp4"
     if change == "content":
         source.write_bytes(b"changed after analysis")
@@ -1529,7 +1622,7 @@ def test_reference_video_set_and_hash_are_rechecked_before_credentials(project, 
     else:
         source.rename(video_dir / "renamed.mp4")
 
-    with pytest.raises(WorkflowError, match="参考视频.*变化|重新离线分析"):
+    with pytest.raises(WorkflowError, match="参考视频.*变化|重新离线分析|当前款号目录"):
         project.workflow.generate(
             "KF1", project.store.load(run_dir).prompt_sha256, paid_confirmation=True
         )

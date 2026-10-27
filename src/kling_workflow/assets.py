@@ -17,6 +17,7 @@ from .models import ProjectPaths
 
 
 ALLOWED_SOURCE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+ALLOWED_VIDEO_SUFFIXES = frozenset({".mp4", ".mov"})
 API_SUFFIXES = frozenset({".jpg", ".jpeg", ".png"})
 MIN_SIDE = 300
 MAX_BYTES = 10 * 1024 * 1024
@@ -50,7 +51,8 @@ _PROJECT_ROLES = (
     "动作参考图",
     "动作参考视频",
 )
-_PROJECT_IMAGE_ROLES = frozenset(_PROJECT_ROLES[:3])
+_PROJECT_IMAGE_ROLES = frozenset(_PROJECT_ROLES[:2])
+_PROJECT_SCENE_ROLE = "场景参考"
 _PROJECT_ACTION_IMAGE_ROLE = "动作参考图"
 _PROJECT_MEDIA_SUFFIXES = ALLOWED_SOURCE_SUFFIXES | frozenset({".mp4", ".mov"})
 _PROJECT_MAPPING_PATTERN = re.compile(
@@ -85,9 +87,9 @@ def classify_current_sku_files(folder: str | Path) -> dict[str, list[object]]:
         suffix = path.suffix.casefold()
         is_image = suffix in image_suffixes
         is_video = suffix in video_suffixes
-        if any(token in name for token in ("正面", "前片", "front")):
+        if is_image and any(token in name for token in ("正面", "前片", "front")):
             result["garment_front"].append(path)
-        elif any(token in name for token in ("背面", "后背", "背影", "back")):
+        elif is_image and any(token in name for token in ("背面", "后背", "背影", "back")):
             result["garment_back"].append(path)
         elif any(token in name for token in ("场景", "环境", "scene")) and (is_image or is_video):
             result["scene_reference"].append(
@@ -144,6 +146,7 @@ class SkuMaterials:
     request_text: str
     review_standard: str
     action_reference_images: tuple[ImageAsset, ...] = ()
+    scene_videos: tuple[Path, ...] = ()
 
 
 def scan_project_materials(
@@ -210,6 +213,7 @@ def scan_project_materials(
     seen: dict[Path, str] = {}
     images: list[ImageAsset] = []
     videos: list[Path] = []
+    scene_videos: list[Path] = []
     action_reference_images: list[ImageAsset] = []
     resolved_folder = folder.resolve(strict=True)
     for role in _PROJECT_ROLES:
@@ -239,6 +243,8 @@ def scan_project_materials(
                 raise AssetError(f"素材类型不支持：{raw_name}")
             if role in _PROJECT_IMAGE_ROLES and suffix not in ALLOWED_SOURCE_SUFFIXES:
                 raise AssetError(f"{role}只能映射图片：{raw_name}")
+            if role == _PROJECT_SCENE_ROLE and suffix not in ALLOWED_SOURCE_SUFFIXES | {".mp4", ".mov"}:
+                raise AssetError(f"{role}只能映射图片或视频：{raw_name}")
             if role == "动作参考视频" and suffix not in {".mp4", ".mov"}:
                 raise AssetError(f"动作参考视频只能映射 MP4 或 MOV：{raw_name}")
             if resolved in seen:
@@ -246,6 +252,10 @@ def scan_project_materials(
             seen[resolved] = role
             if role in _PROJECT_IMAGE_ROLES:
                 images.append(_inspect_image(path, role))
+            elif role == _PROJECT_SCENE_ROLE and suffix in ALLOWED_SOURCE_SUFFIXES:
+                images.append(_inspect_image(path, role))
+            elif role == _PROJECT_SCENE_ROLE:
+                scene_videos.append(path)
             elif role == _PROJECT_ACTION_IMAGE_ROLE:
                 action_reference_images.append(_inspect_image(path, role))
             else:
@@ -276,6 +286,7 @@ def scan_project_materials(
         request_text=request_text,
         review_standard=review_standard,
         action_reference_images=tuple(action_reference_images),
+        scene_videos=tuple(scene_videos),
     )
 
 
@@ -317,11 +328,15 @@ def scan_sku_images(paths: ProjectPaths, sku: str) -> tuple[ImageAsset, ...]:
     except OSError as exc:
         raise AssetError(f"无法读取款号 {sku} 的参考图目录：{sku_dir}") from exc
 
-    unsupported = [path for path in files if path.suffix.lower() not in ALLOWED_SOURCE_SUFFIXES]
+    unsupported = [
+        path for path in files
+        if path.suffix.lower() not in ALLOWED_SOURCE_SUFFIXES | ALLOWED_VIDEO_SUFFIXES
+    ]
     if unsupported:
         names = "、".join(path.name for path in unsupported)
         raise AssetError(f"款号 {sku} 含不支持的图片文件（仅支持 JPG、JPEG、PNG、WEBP）：{names}")
 
+    files = [path for path in files if path.suffix.lower() in ALLOWED_SOURCE_SUFFIXES]
     if not 2 <= len(files) <= 4:
         raise AssetError(f"款号 {sku} 必须有 2–4 张参考图；最多 4 张，不能静默丢弃图片")
 
@@ -344,7 +359,7 @@ def prepare_api_images(assets: tuple[ImageAsset, ...], run_dir: Path) -> Prepare
     if not min_images <= len(ordered) <= 4:
         expected = "1–4" if project_roles else "2–4"
         raise AssetError(f"款号必须有 {expected} 张参考图；最多 4 张")
-    allowed_roles = {"frontal", "reference", *_PROJECT_IMAGE_ROLES}
+    allowed_roles = {"frontal", "reference", *_PROJECT_IMAGE_ROLES, _PROJECT_SCENE_ROLE}
     if any(asset.role not in allowed_roles for asset in ordered):
         raise AssetError("参考图角色无效")
     fronts = [asset for asset in ordered if asset.role in {"frontal", "主参考图"}]

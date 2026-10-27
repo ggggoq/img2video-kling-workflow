@@ -120,6 +120,13 @@ def test_mismatched_reference_duration_is_not_compressed_or_stretched():
         )
 
 
+def test_reference_duration_is_the_only_shot_total_and_4_point_5_cannot_be_extended():
+    with pytest.raises(PromptError, match="时长.*完全相等"):
+        render_prompt_markdown(
+            [valid_shot(1, 5)], duration=5, reference_duration_seconds=4.5
+        )
+
+
 def test_integral_float_shot_durations_are_encoded_as_exact_integer_seconds(tmp_path):
     prepared = make_prepared_frame(tmp_path, "first-frame.png", png_frame_bytes())
     payload = build_video_payload(
@@ -131,6 +138,14 @@ def test_integral_float_shot_durations_are_encoded_as_exact_integer_seconds(tmp_
     assert payload["duration"] == "4"
     assert [shot["duration"] for shot in payload["multi_prompt"]] == ["2", "2"]
     assert not {"speed", "motion_speed"}.intersection(payload)
+
+
+def test_video_payload_sets_standard_speed_explicitly(tmp_path):
+    prepared = make_prepared_frame(tmp_path, "first-frame.png", png_frame_bytes())
+    payload = build_video_payload(
+        prepared, [valid_shot(1, 4)], element_id=123, external_task_id="offline-run"
+    )
+    assert payload["local_generation_policy"]["speed"] == "standard"
 
 
 def test_validate_shots_enforces_count_each_prompt_placeholder_and_fixed_suffix():
@@ -674,6 +689,7 @@ def test_build_video_payload_matches_kling_v3_pro_sound_off_portrait_contract(tm
         "sound": "off",
         "external_task_id": "run-1",
         "watermark_info": {"enabled": False},
+        "local_generation_policy": {"speed": "standard"},
     }
     assert not payload["image"].startswith("data:")
     assert "prompt" not in payload

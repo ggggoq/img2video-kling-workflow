@@ -12,7 +12,7 @@ from pathlib import Path
 
 _SAFE_COMMAND = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
 _SAFE_SKU = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_SAFE_VERSION = re.compile(r"^v[0-9]{3,6}$")
+_SAFE_VERSION = re.compile(r"^(?:v[0-9]{3,6}|[0-9]{8}-[0-9]{6})$")
 _REPARSE_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _SAFE_STEP_MODELS = frozenset({"Luna", "Sol", "Web", "local"})
 _SAFE_STEP_ROLES = frozenset({"initial_draft", "review", "source_lookup", "query", "download"})
@@ -183,6 +183,9 @@ class ProcessingLog:
         result: str,
         evidence: str = "",
         exception: str = "",
+        sku: str | None = None,
+        version: str | None = None,
+        prompt_sha256: str | None = None,
     ) -> None:
         """Append a bounded outcome record without request content or hidden reasoning."""
         if self._finished:
@@ -216,6 +219,20 @@ class ProcessingLog:
             "evidence": evidence.strip(),
             "exception": exception.strip(),
         }
+        if sku is not None:
+            safe_sku = _safe_optional(sku, _SAFE_SKU)
+            if safe_sku is None:
+                raise ProcessingLogError("invalid processing log SKU context")
+            entry["sku"] = safe_sku
+        if version is not None:
+            safe_version = _safe_optional(version, _SAFE_VERSION)
+            if safe_version is None:
+                raise ProcessingLogError("invalid processing log version context")
+            entry["version"] = safe_version
+        if prompt_sha256 is not None:
+            if not re.fullmatch(r"[0-9a-f]{64}", prompt_sha256):
+                raise ProcessingLogError("invalid processing log prompt context")
+            entry["prompt_sha256"] = prompt_sha256
         try:
             _write_all(self._handle, _encode_entry(entry))
             os.fsync(self._handle)

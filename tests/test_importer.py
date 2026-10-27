@@ -33,6 +33,41 @@ def test_current_sku_preflight_does_not_read_sibling_or_nested_sku_files(tmp_pat
     assert all(Path(item).parent == current for values in result.values() for item in values if isinstance(item, Path))
 
 
+def test_scene_video_flows_through_import_asset_preparation_and_analysis(tmp_path):
+    from kling_workflow.assets import scan_project_materials
+
+    source = tmp_path / "picked-current-sku"
+    source.mkdir()
+    Image.new("RGB", (400, 600), (20, 30, 40)).save(source / "front.jpg")
+    Image.new("RGB", (400, 600), (40, 30, 20)).save(source / "detail.jpg")
+    (source / "scene.mp4").write_bytes(b"scene video")
+    (source / "action.mp4").write_bytes(b"action video")
+    paths = ProjectPaths(tmp_path / "project")
+    paths.root.mkdir()
+    workflow = Workflow(paths, video_analyzer=_offline_analyzer)
+
+    imported = import_standard_folder(
+        source, SKU, paths,
+        role_assignments={
+            "front.jpg": "主参考图", "detail.jpg": "服装细节_正面",
+            "scene.mp4": "场景参考", "action.mp4": "动作参考视频",
+        },
+        video_probe=lambda _path: True,
+    )
+    materials = scan_project_materials(paths, SKU)
+    run_dir = workflow.prepare(SKU, reference_group=Path(imported["group_manifest"]))
+    run_record = workflow.store.load(run_dir)
+    metadata = workflow._read_metadata(run_dir)
+    rows = metadata["video_manifest"]["videos"]
+
+    assert {Path(row["path"]).name for row in rows} == {
+        imported["mapping"]["场景参考"][0], imported["mapping"]["动作参考视频"][0]
+    }
+    assert {row["role"] for row in rows} == {"scene_reference", "action_reference"}
+    assert materials.scene_videos[0].name == imported["mapping"]["场景参考"][0]
+    assert run_record.sku == SKU
+
+
 def test_suggestions_continue_numbering_and_preserve_source_extension(tmp_path):
     source = tmp_path / "YF96400660 2"
     source.mkdir()

@@ -39,6 +39,18 @@ def test_cache_hit_reuses_record_without_constructing_decoder_and_invalidates_di
         "sample_timestamps": [0.0, 1.0, 2.0, 3.0],
         "scene_boundaries": [],
         "contact_sheet": str(sheet),
+        "file_size_bytes": source.stat().st_size,
+        "mtime_ns": source.stat().st_mtime_ns,
+        "absolute_path": str(source.resolve()),
+        "aspect_ratio": 1.5,
+        "decode_status": "complete",
+        "key_frames": [0.0, 3.0],
+        "action_timeline": [{"time": 0.0, "action": "未知"}],
+        "shot_table": [{"start": 0.0, "end": 4.0}],
+        "camera_angle": "未知",
+        "person_orientation": "未知",
+        "transitions": "未知",
+        "final_conclusion": "结构化证据已记录",
     }
     entry_path = cache.store(record, "analysis-v1", {"interval": 0.25})
 
@@ -59,6 +71,36 @@ def test_cache_hit_reuses_record_without_constructing_decoder_and_invalidates_di
     del stored["record"]["fps"]
     entry_path.write_text(__import__("json").dumps(stored), encoding="utf-8")
     assert cache.load(source, "analysis-v1", {"interval": 0.25}).hit is False
+
+
+def test_cache_miss_when_any_full_evidence_contract_field_is_missing(tmp_path):
+    from kling_workflow.video_cache import VideoAnalysisCache
+
+    source = tmp_path / "action.mp4"
+    source.write_bytes(b"stable")
+    sheet = tmp_path / "sheet.png"
+    sheet.write_bytes(contact_sheet_bytes())
+    record = {
+        "path": str(source), "absolute_path": str(source.resolve()), "status": "success",
+        "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "backend_name": "offline", "frame_count": 4, "fps": 1.0, "width": 48,
+        "height": 32, "duration_seconds": 4.0, "sample_timestamps": [0.0, 1.0, 2.0, 3.0],
+        "scene_boundaries": [], "contact_sheet": str(sheet),
+        "file_size_bytes": source.stat().st_size, "mtime_ns": source.stat().st_mtime_ns,
+        "aspect_ratio": 1.5, "decode_status": "complete", "key_frames": [0.0],
+        "action_timeline": [{"time": 0.0, "action": "未知"}],
+        "shot_table": [{"start": 0.0, "end": 4.0}], "camera_angle": "未知",
+        "person_orientation": "未知", "transitions": "未知",
+        "final_conclusion": "结构化证据已记录",
+    }
+    cache = VideoAnalysisCache(tmp_path / "cache")
+    entry = cache.store(record, "v1", {})
+    assert cache.load(source, "v1", {}).hit
+    import json
+    payload = json.loads(entry.read_text(encoding="utf-8"))
+    del payload["record"]["action_timeline"]
+    entry.write_text(json.dumps(payload), encoding="utf-8")
+    assert not cache.load(source, "v1", {}).hit
 
 
 def test_cached_analysis_manifest_does_not_construct_decoder_on_repeat(tmp_path):

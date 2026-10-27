@@ -27,7 +27,7 @@ _ROLES = {
     "服装细节_背面": ("服装细节_背面", "image"),
     "服装细节_面料": ("服装细节_面料", "image"),
     "服装细节_其他": ("服装细节_其他", "image"),
-    "场景参考": ("场景参考", "image"),
+    "场景参考": ("场景参考", "media"),
     "动作参考图": ("动作参考", "image"),
     "动作参考视频": ("动作参考", "video"),
 }
@@ -90,7 +90,11 @@ def suggest_standard_names(
         if role == "待确认":
             continue
         kind = _ROLES[role][1]
-        allowed = _IMAGE_SUFFIXES if kind == "image" else _VIDEO_SUFFIXES
+        allowed = (
+            _IMAGE_SUFFIXES | _VIDEO_SUFFIXES
+            if kind == "media"
+            else _IMAGE_SUFFIXES if kind == "image" else _VIDEO_SUFFIXES
+        )
         if path.suffix.lower() not in allowed:
             raise ImportError(f"素材角色与文件类型不匹配：{path.name} -> {role}")
 
@@ -194,7 +198,12 @@ def validate_standard_folder(
             raise ImportError(f"文件名不符合款号与标准角色命名：{path.name}")
         role = _role_from_name(match.group("role"), path.suffix)
         kind = _ROLES[role][1]
-        if path.suffix.lower() not in (_IMAGE_SUFFIXES if kind == "image" else _VIDEO_SUFFIXES):
+        allowed_suffixes = (
+            _IMAGE_SUFFIXES | _VIDEO_SUFFIXES
+            if kind == "media"
+            else _IMAGE_SUFFIXES if kind == "image" else _VIDEO_SUFFIXES
+        )
+        if path.suffix.lower() not in allowed_suffixes:
             raise ImportError(f"素材角色与文件扩展名不匹配：{path.name}")
         role_indexes[role].append(int(match.group("index")))
         resolved = path.resolve(strict=True)
@@ -286,7 +295,10 @@ def import_standard_folder(
         elif role == "服装细节参考":
             _inspect_image(source_by_name[name], "服装细节参考")
         elif role == "场景参考":
-            _inspect_image(source_by_name[name], "场景参考")
+            if source_by_name[name].suffix.lower() in _IMAGE_SUFFIXES:
+                _inspect_image(source_by_name[name], "场景参考")
+            elif not _probe_video(source_by_name[name], video_probe):
+                raise ImportError(f"场景参考视频无法打开或解码首帧：{name}")
         elif role == "动作参考图":
             _inspect_image(source_by_name[name], "动作参考图")
         elif not _probe_video(source_by_name[name], video_probe):

@@ -327,7 +327,10 @@ def test_create_video_posts_payload_once_and_parses_safe_task_fields():
         )
 
     client, http, requests = client_for(handler)
-    payload = {"model_name": "kling-v3", "external_task_id": "video-run-1"}
+    payload = {
+        "model_name": "kling-v3", "external_task_id": "video-run-1",
+        "local_generation_policy": {"speed": "standard"},
+    }
 
     result = client.create_video(payload)
 
@@ -335,7 +338,9 @@ def test_create_video_posts_payload_once_and_parses_safe_task_fields():
     assert len(requests) == 1
     assert requests[0].method == "POST"
     assert requests[0].url == "https://api-beijing.klingai.com/v1/videos/image2video"
-    assert json.loads(requests[0].content) == payload
+    assert json.loads(requests[0].content) == {
+        "model_name": "kling-v3", "external_task_id": "video-run-1"
+    }
     assert requests[0].headers["Authorization"] == "Bearer jwt-test"
     assert requests[0].extensions["timeout"] == {
         "connect": 30.0,

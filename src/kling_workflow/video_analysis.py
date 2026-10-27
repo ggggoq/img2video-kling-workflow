@@ -87,11 +87,56 @@ class VideoMetadata:
     scene_boundaries: list[float] = field(default_factory=list)
     contact_sheet: Path | None = None
     error: str | None = None
+    absolute_path: str | None = None
+    file_size_bytes: int | None = None
+    mtime_ns: int | None = None
+    aspect_ratio: float | None = None
+    decode_status: str | None = None
+    key_frames: list[dict[str, object]] = field(default_factory=list)
+    action_timeline: list[dict[str, object]] = field(default_factory=list)
+    shot_table: list[dict[str, object]] = field(default_factory=list)
+    camera_angle: str | None = None
+    person_orientation: str | None = None
+    transitions: str | None = None
+    final_conclusion: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         result = asdict(self)
         result["path"] = str(self.path)
         result["contact_sheet"] = str(self.contact_sheet) if self.contact_sheet else None
+        if self.status == "success":
+            try:
+                source = Path(self.path)
+                metadata = source.stat()
+                result["absolute_path"] = str(source.resolve(strict=True))
+                result["file_size_bytes"] = int(metadata.st_size)
+                result["mtime_ns"] = int(metadata.st_mtime_ns)
+            except OSError:
+                pass
+            if result["aspect_ratio"] is None and self.width and self.height:
+                result["aspect_ratio"] = self.width / self.height
+            if result["decode_status"] is None and self.frame_count and self.fps:
+                result["decode_status"] = "complete"
+            if not result["key_frames"]:
+                result["key_frames"] = [
+                    {"timestamp_seconds": timestamp, "evidence": "contact_sheet_sample"}
+                    for timestamp in self.sample_timestamps
+                ]
+            if not result["action_timeline"]:
+                result["action_timeline"] = [
+                    {"timestamp_seconds": timestamp, "action": "未知；待按联系表复核"}
+                    for timestamp in self.sample_timestamps
+                ]
+            if not result["shot_table"] and self.duration_seconds:
+                result["shot_table"] = _shot_table(self.duration_seconds, self.scene_boundaries)
+            for field_name, default in (
+                ("camera_angle", "未知；待按联系表复核"),
+                ("person_orientation", "未知；待按联系表复核"),
+                ("transitions", "未知；待按联系表复核"),
+                ("final_conclusion", "本地解码完整；语义结论待复核"),
+            ):
+                if result[field_name] is None:
+                    result[field_name] = default
         return result
 
 
@@ -165,6 +210,7 @@ def extract_analysis_manifest(
     factory = decoder_factory or _opencv_decoder_factory
 
     metadata: list[VideoMetadata] = []
+    cached_records: set[int] = set()
     rendered: list[tuple[Path, bytes, tuple[Path, ...]]] = []
     for index, source in enumerate(sources, start=1):
         if _is_network_path(source):
@@ -184,6 +230,7 @@ def extract_analysis_manifest(
                 record = None
             if record is not None:
                 metadata.append(record)
+                cached_records.add(id(record))
                 rendered.append((Path(record.contact_sheet.name), sheet_bytes, (source,)))
                 continue
         try:
@@ -206,7 +253,7 @@ def extract_analysis_manifest(
     if rendered:
         _publish_contact_sheets(output_dir, rendered)
     for record in metadata:
-        if record.status == "success":
+        if record.status == "success" and id(record) not in cached_records:
             _cache_store(cache, record)
     return AnalysisManifest(videos=metadata)
 
@@ -231,6 +278,9 @@ def _cached_metadata(
     required = {
         "sha256", "backend_name", "frame_count", "fps", "width", "height",
         "duration_seconds", "sample_timestamps", "scene_boundaries", "contact_sheet",
+        "absolute_path", "file_size_bytes", "mtime_ns", "aspect_ratio", "decode_status",
+        "key_frames", "action_timeline", "shot_table", "camera_angle",
+        "person_orientation", "transitions", "final_conclusion",
     }
     if not required <= set(cached) or cached.get("status") != "success":
         raise ValueError("incomplete video analysis cache record")
@@ -252,6 +302,18 @@ def _cached_metadata(
         sample_timestamps=[float(item) for item in cached["sample_timestamps"]],
         scene_boundaries=[float(item) for item in cached["scene_boundaries"]],
         contact_sheet=sheet_path,
+        absolute_path=str(source.resolve(strict=True)),
+        file_size_bytes=int(source.stat().st_size),
+        mtime_ns=int(source.stat().st_mtime_ns),
+        aspect_ratio=float(cached["aspect_ratio"]),
+        decode_status=str(cached["decode_status"]),
+        key_frames=list(cached["key_frames"]),
+        action_timeline=list(cached["action_timeline"]),
+        shot_table=list(cached["shot_table"]),
+        camera_angle=str(cached["camera_angle"]),
+        person_orientation=str(cached["person_orientation"]),
+        transitions=str(cached["transitions"]),
+        final_conclusion=str(cached["final_conclusion"]),
     )
     return record, sheet_bytes
 
@@ -319,6 +381,24 @@ def _analyze_video(
             duration_seconds=duration,
             sample_timestamps=[round(item[0], 3) for item in samples],
             scene_boundaries=[round(timestamp, 3) for timestamp in boundaries],
+            absolute_path=str(path.resolve(strict=True)),
+            file_size_bytes=int(path.stat().st_size),
+            mtime_ns=int(path.stat().st_mtime_ns),
+            aspect_ratio=width / height,
+            decode_status="complete",
+            key_frames=[
+                {"timestamp_seconds": round(item[0], 3), "evidence": "contact_sheet_sample"}
+                for item in samples
+            ],
+            action_timeline=[
+                {"timestamp_seconds": round(item[0], 3), "action": "未知；待按联系表复核"}
+                for item in samples
+            ],
+            shot_table=_shot_table(duration, boundaries),
+            camera_angle="未知；待按联系表复核",
+            person_orientation="未知；待按联系表复核",
+            transitions="未知；待按联系表复核",
+            final_conclusion="本地解码完整；语义结论待复核",
         )
         # The index avoids collisions when two input files share a stem.
         record.contact_sheet = sheet_path
@@ -342,6 +422,15 @@ def _analyze_video(
             snapshot_identity=snapshot_identity,
             snapshot_directory_identity=snapshot_directory_identity,
         )
+
+
+def _shot_table(duration: float, boundaries: list[float]) -> list[dict[str, object]]:
+    points = [0.0, *(value for value in boundaries if 0 < value < duration), duration]
+    points = sorted(set(round(value, 3) for value in points))
+    return [
+        {"index": index, "start_seconds": start, "end_seconds": end}
+        for index, (start, end) in enumerate(zip(points, points[1:]), start=1)
+    ]
 
 
 def _create_video_snapshot(

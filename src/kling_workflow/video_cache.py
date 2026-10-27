@@ -25,6 +25,18 @@ _ANALYSIS_FIELDS = frozenset(
         "sample_timestamps",
         "scene_boundaries",
         "contact_sheet",
+        "absolute_path",
+        "file_size_bytes",
+        "mtime_ns",
+        "aspect_ratio",
+        "decode_status",
+        "key_frames",
+        "action_timeline",
+        "shot_table",
+        "camera_angle",
+        "person_orientation",
+        "transitions",
+        "final_conclusion",
     }
 )
 
@@ -79,7 +91,17 @@ class VideoAnalysisCache:
                     image.verify()
             except (OSError, RuntimeError, ValueError):
                 return CacheLookup(False)
-            return CacheLookup(True, dict(record))
+            bound = dict(record)
+            source_stat = source.stat()
+            bound.update(
+                {
+                    "path": str(source.resolve(strict=True)),
+                    "absolute_path": str(source.resolve(strict=True)),
+                    "file_size_bytes": int(source_stat.st_size),
+                    "mtime_ns": int(source_stat.st_mtime_ns),
+                }
+            )
+            return CacheLookup(True, bound)
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
             return CacheLookup(False)
 
@@ -97,6 +119,13 @@ class VideoAnalysisCache:
         digest = _sha256_file(source_path)
         if not _is_complete_record(normalized, digest):
             raise ValueError("video analysis cache record is incomplete or stale")
+        source_stat = source_path.stat()
+        if (
+            normalized.get("absolute_path") != str(source_path.resolve(strict=True))
+            or normalized.get("file_size_bytes") != source_stat.st_size
+            or normalized.get("mtime_ns") != source_stat.st_mtime_ns
+        ):
+            raise ValueError("video analysis cache source identity metadata is stale")
         if not isinstance(analysis_version, str) or not analysis_version.strip():
             raise ValueError("analysis_version must be non-empty")
         config = _normalize_config(decode_config)
@@ -177,6 +206,31 @@ def _is_complete_record(record: object, expected_digest: str) -> bool:
         return False
     if not isinstance(record.get("backend_name"), str) or not record["backend_name"].strip():
         return False
+    absolute_path = record.get("absolute_path")
+    if not isinstance(absolute_path, str) or not Path(absolute_path).is_absolute():
+        return False
+    for field in ("file_size_bytes", "mtime_ns"):
+        value = record.get(field)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return False
+    aspect_ratio = record.get("aspect_ratio")
+    if (
+        isinstance(aspect_ratio, bool)
+        or not isinstance(aspect_ratio, (int, float))
+        or not math.isfinite(float(aspect_ratio))
+        or aspect_ratio <= 0
+        or not math.isclose(float(aspect_ratio), record["width"] / record["height"], rel_tol=0, abs_tol=1e-9)
+    ):
+        return False
+    if record.get("decode_status") != "complete":
+        return False
+    if not all(isinstance(record.get(field), list) for field in (
+        "key_frames", "action_timeline", "shot_table"
+    )):
+        return False
+    for field in ("camera_angle", "person_orientation", "transitions", "final_conclusion"):
+        if not isinstance(record.get(field), str) or not record[field].strip():
+            return False
     for field in ("sample_timestamps", "scene_boundaries"):
         values = record[field]
         if any(

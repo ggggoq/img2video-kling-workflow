@@ -52,6 +52,7 @@ _KNOWN_COMMANDS = frozenset(
         "import-and-prepare",
         "register-external-task",
         "complete-external-task",
+        "resume-local-validation",
         "save-prompt",
         "record-role-step",
         "verify-no-watermark",
@@ -272,13 +273,15 @@ def _build_parser() -> argparse.ArgumentParser:
     external.add_argument("--external-task-id", required=True)
     external.add_argument("--provider", choices=("mcp", "api"), required=True)
     external.add_argument("--confirm-paid-request", action="store_true", required=True)
-    external.add_argument("--watermark-enabled", choices=("false",), required=True)
 
     external_result = sub.add_parser("complete-external-task", add_help=False)
     external_result.add_argument("--sku", required=True)
     external_result.add_argument("--version", required=True)
     external_result.add_argument("--task-id", required=True)
     external_result.add_argument("--video-path", type=Path, required=True)
+
+    local_validation = sub.add_parser("resume-local-validation", add_help=False)
+    local_validation.add_argument("--sku", required=True)
 
     save = sub.add_parser("save-prompt", add_help=False)
     save.add_argument("--run", type=Path, required=True)
@@ -560,7 +563,6 @@ def _dispatch(
             external_task_id=args.external_task_id,
             provider=args.provider,
             paid_confirmation=True,
-            watermark_enabled=False,
         )
         return _run_record_result(record)
 
@@ -573,6 +575,10 @@ def _dispatch(
             video_path=args.video_path,
         )
         return _run_record_result(record)
+
+    if command == "resume-local-validation":
+        workflow = _make_workflow(root, local_validation=True, processing_log=processing_log)
+        return _run_record_result(workflow.resume_local_validation(args.sku))
 
     if command == "credential-status":
         store = _make_credential_store()

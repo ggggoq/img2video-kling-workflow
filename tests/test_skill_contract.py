@@ -194,14 +194,20 @@ def test_processing_log_preserves_legacy_timestamp_task_context(tmp_path):
         network_mode="offline",
         paid_authorization_present=False,
     )
+    with pytest.raises(TypeError):
+        log.record_step(
+            model="Sol", role="review", reason="复核旧目录任务", result="approved",
+            sku="KF1", version="20261027-120000", prompt_sha256="a" * 64,
+        )
     log.record_step(
         model="Sol", role="review", reason="复核旧目录任务", result="approved",
-        sku="KF1", version="20261027-120000", prompt_sha256="a" * 64,
+        evidence="SHA 已核对", sku="KF1", version="20261027-120000",
     )
     log.finish(status="success", exit_code=0)
     entries = [json.loads(line) for line in log.path.read_text(encoding="utf-8").splitlines()]
     assert entries[0]["version"] == "20261027-120000"
     assert entries[1]["version"] == "20261027-120000"
+    assert "prompt_sha256" not in log.path.read_text(encoding="utf-8")
 
 
 def test_beginner_guide_has_copy_ready_examples_and_operating_boundaries():

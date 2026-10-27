@@ -75,3 +75,32 @@
 - **审核/交付：**Sol approved 记录与 SKU/版本/提示词 SHA 一致才可付费；审核不随 Workflow 重建消失。服务端无水印声明必须是 false 且待审核文件需要明确 `verified_no_watermark`；本地 validator 尚不做可靠像素级水印检测，因此实际需通过人工复核命令记录待审核文件证据。unknown 不会自动完成或归档。
 - **速度与缓存：**标准速度作为工作流本地规则显式保存；远端 API 未提供可验证速度字段，故不发送未支持 payload 字段。缓存必需字段齐全才命中，不缓存/复用服装一致性结论。没有创建动作模板。
 - **剩余风险：**人工水印复核的可靠性依赖操作者真实检查最终候选视频；系统可校验复核状态、候选哈希及服务端声明，但不能替代人眼。没有真实可灵服务端/付费调用，也没有真实视频自动水印视觉检测器的验收；按用户要求未联网、未调用 MCP/凭证/付费接口。Windows 链接权限造成 6 个测试跳过。
+
+## Fix round 2：Sol scoped re-review
+
+### 修复文件
+
+- `src/kling_workflow/workflow.py`：外部任务登记不再储存或信任 CLI/调用方布尔值；只从已认证客户端查询返回的结构化 `RemoteVideo.watermark_enabled` 生成任务编号绑定证明。导入结果 unknown 时保留候选、进入 `validation_pending`；人工复核绑定候选 SHA 后，`resume_local_validation()` 仅本地重新执行真实视频校验、写 `视频校验.json`、发布正式结果和写审计记录。证明缺失、未知、候选身份改变或人工复核缺失时都 fail-closed。`resume()` 对 `validation_pending` 明确拒绝远程查询。
+- `src/kling_workflow/cli.py`、`04系统配置/运行可灵工作流.ps1`：移除可由操作者自报的 `--watermark-enabled false`；增加 `resume-local-validation`、`本地恢复水印复核` 和 `人工水印复核` 操作入口。
+- `src/kling_workflow/processing_log.py`、`src/kling_workflow/workflow.py`：处理日志 API 不再接受或序列化 `prompt_sha256`；处理日志只写“SHA 已核对”等非敏感证明，任务 metadata 中的 SHA 绑定保留。
+- `src/kling_workflow/video_analysis.py`、`src/kling_workflow/video_cache.py`：缓存区分 `semantic_pending` 与 `semantic_complete`。基础解码缓存可命中但 `semantic_hit=False`；语义命中要求结构化 review 六字段完整且动作时间轴、分镜、角度、朝向、衔接、结论均非占位。服装一致性检查仍独立按 SKU 执行。
+- `.agents/skills/kling-image-to-video/SKILL.md`、`项目运行说明.md`：补齐服务端证明前置条件、unknown 候选保留、逐帧人工复核、纯本地恢复步骤、无证明不可发布、standard 本地策略及语义缓存边界。
+- 测试：更新 `tests/test_cli.py`、`tests/test_skill_contract.py`、`tests/test_workflow.py`、`tests/test_video_cache.py`；新增 `tests/test_processing_log_round2.py`。未创建“一个参考视频建立一个动作模板”。
+
+### TDD 红 / 绿证据
+
+- 先新增语义状态/占位内容缓存测试、处理日志不接受 SHA 测试和 CLI 不能自报水印测试。首次有效红灯命令 `.venv\Scripts\python.exe -m pytest -q --basetemp=.pytest-tmp-round2 tests/test_video_cache.py tests/test_processing_log_round2.py tests/test_cli.py::test_external_registration_cli_has_no_self_asserted_watermark_flag` 中，缓存 manifest 缺少 `semantic_analysis_status`、语义占位仍可存作完整、CLI 接受 `--watermark-enabled false` 等失败，退出码 1。处理日志用例初次运行暴露了测试初始化方式错误（非生产行为失败）；修正用例后，最终正向/负向日志断言均通过。
+- 外部结果端到端用例覆盖 authenticated query proof → 导入 unknown → 保留 pending → 人工复核绑定候选 → 纯本地视频校验、发布和报告。语义与日志/CLI红灯覆盖旧代码直接缺失行为；该端到端用例是在实现期间加入，未将其单独宣称为实现前红灯。
+- 聚焦绿灯：`.venv\Scripts\python.exe -m pytest -q --basetemp=.pytest-tmp-round2-verify tests/test_video_cache.py tests/test_processing_log_round2.py tests/test_cli.py::test_external_task_cli_requires_current_confirmation_and_uses_offline_workflow tests/test_cli.py::test_external_registration_cli_has_no_self_asserted_watermark_flag tests/test_skill_contract.py::test_processing_log_preserves_legacy_timestamp_task_context tests/test_workflow.py::test_external_api_task_uses_local_version_prompt_hash_and_pending_gate` — **退出码 0；10 passed**。最终 API query 任务名/自声明 proof 负断言/请求速度字段断言更新后再次聚焦运行，**退出码 0；11 passed**。
+- 全量批次：`.venv\Scripts\python.exe -m pytest -q --basetemp=.pytest-tmp-round2-final` — **退出码 0；538 passed, 6 skipped，311.38 秒**。6 个跳过均是 Windows 环境无法创建 symlink/junction/reparse point；没有真实 API/MCP/付费调用。
+- `git diff --check` — **退出码 0**。全量套件中的正式目录样本 `test_readonly_integration_on_formal_materials_directory` 使用 `01_素材库/JF95496780` 真实只读目录；外部恢复、语义占位和缓存完整完成用例为本地合成夹具，不将它们称为真实目录验证。
+
+### IMPLEMENTER 自审与未解决风险
+
+- `ProcessingLog.record_step()` 不再接受 SHA 参数；现有用户提供的任务 metadata SHA 保持不变。测试对记录 JSONL 检查 `prompt_sha256` 不存在。
+- API `RemoteVideo` 查询若没有服务端明确 `watermark_info.enabled=false`，证明不会成立；API 实际合同/服务端真实性未在线验证。MCP 外部任务在没有可核验查询返回时会保持 pending，人工复核不覆盖服务端证明要求。
+- 本地 `standard` 是防止本地规则选择 fast/ultrafast 的策略，不是远端实际速度的证明；可灵合同没有本次可验证的 speed 字段，远端速度映射仍待权威接口确认，程序不向 API 伪造该字段。
+- 人工逐帧检查依赖操作者诚实执行；没有可靠像素级水印检测器。真实视频技术校验仍必须成功，不会因人工复核而跳过。
+- `semantic_complete` 验证的是结构化语义记录合同；目前自动解码只写 `semantic_pending`，不会伪造完整语义。服装/人物一致性仍按 SKU 单独复核。
+- 技能压力场景的完整“无技能/有技能”代理评估未运行：该轮明确禁止创建子代理；新增的可执行操作契约和测试用例已本地检查。未实现动作模板。
+- `04系统配置/运行可灵工作流.ps1` 在轮次开始前已经有与本任务无关的未提交导入命令扩展；保留了工作区原改动并在该文件中添加本轮人工复核/本地恢复命令，但为避免把先前用户改动混入 fix commit，本轮未暂存该脚本。此两条包装命令需在后续明确整合时提交；CLI 与技能/运行说明已在本提交内。

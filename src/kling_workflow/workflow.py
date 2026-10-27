@@ -549,7 +549,6 @@ class Workflow:
                         reason=draft_event["reason"], result=draft_event["result"],
                         evidence=draft_event["evidence"], sku=run.sku,
                         version=run_path.name if re.fullmatch(r"v\d{3,6}", run_path.name) else None,
-                        prompt_sha256=digest,
                     )
             return self._update_run(
                 run_path,
@@ -774,7 +773,6 @@ class Workflow:
                     recorder(
                         model=model, role=role, reason=reason.strip(), result=result.strip(),
                         evidence=evidence.strip(), sku=sku, version=version,
-                        prompt_sha256=prompt_digest,
                     )
             return event
 
@@ -789,8 +787,6 @@ class Workflow:
             transaction = metadata.get("download_transaction")
             if not isinstance(transaction, Mapping) or transaction.get("status") != "downloaded":
                 raise WorkflowError("没有等待水印人工复核的下载候选")
-            if transaction.get("watermark_enabled") is not False:
-                raise WorkflowError("服务端未明确标记无水印，不能进行完成复核")
             if (
                 transaction.get("video_task_id") != run.video_task_id
                 or transaction.get("video_external_id") != run.video_external_id
@@ -836,7 +832,6 @@ class Workflow:
                         result="verified_no_watermark", evidence="当前候选 SHA-256 已绑定",
                         sku=run.sku,
                         version=run_path.name if re.fullmatch(r"v\d{3,6}", run_path.name) else None,
-                        prompt_sha256=run.prompt_sha256,
                     )
             return review
 
@@ -863,13 +858,10 @@ class Workflow:
         external_task_id: str,
         paid_confirmation: bool,
         provider: str = "mcp",
-        watermark_enabled: bool | None = None,
     ) -> RunRecord:
         """Record an already-authorized MCP/API task without storing URLs or tokens."""
         if paid_confirmation is not True:
             raise ApprovalError("登记外部付费任务需要本轮明确的开始生成授权")
-        if watermark_enabled is not False:
-            raise WorkflowError("外部任务必须提供服务端明确 watermark_enabled=False 证据")
         try:
             _validate_sku_segment(sku)
         except (TypeError, ValueError):
@@ -926,7 +918,6 @@ class Workflow:
                     "video_external_id": safe_external,
                     "external_task_registered_at": self._now_iso(),
                     "paid_confirmation_recorded": True,
-                    "watermark_enabled": False,
                 }
             )
             self._write_metadata(run_dir, metadata)
@@ -977,9 +968,8 @@ class Workflow:
                 or metadata.get("video_task_id") != safe_task
                 or run.video_task_id != safe_task
                 or metadata.get("video_external_id") != run.video_external_id
-                or metadata.get("watermark_enabled") is not False
             ):
-                raise WorkflowError("本地版本与外部任务登记或无水印元数据不匹配，拒绝导入")
+                raise WorkflowError("本地版本与外部任务登记不匹配，拒绝导入")
             expected_sha = run.prompt_sha256
             if (
                 not isinstance(expected_sha, str)
@@ -994,7 +984,7 @@ class Workflow:
             ):
                 raise WorkflowError("外部任务提示词 SHA 校验失败，拒绝导入结果")
             if metadata.get("download_transaction") is not None:
-                raise WorkflowError("该外部任务已有下载事务，请保留候选文件并人工处理")
+                raise WorkflowError("该外部任务已有下载事务；请用 resume-local-validation 继续")
             source = Path(video_path)
             _reject_reparse_components(source)
             self._assert_regular_file(source)
@@ -1033,7 +1023,7 @@ class Workflow:
                 "planned_final": final.name,
                 "video_task_id": safe_task,
                 "video_external_id": run.video_external_id,
-                "watermark_enabled": False,
+                "watermark_enabled": self._trusted_external_watermark(metadata, run),
                 "size_bytes": source_size,
                 "sha256": source_digest,
                 "file_identity": {
@@ -1045,6 +1035,8 @@ class Workflow:
             metadata.update({"stage": "downloaded", "download_transaction": transaction})
             self._write_metadata(run_dir, metadata)
             try:
+                if transaction.get("watermark_enabled") is not False:
+                    raise WorkflowError("缺少绑定当前任务的可核验服务端 watermark_info.enabled=False；候选保留待处理")
                 manual_watermark_review = metadata.get("watermark_review")
                 manual_watermark_verified = (
                     transaction.get("watermark_enabled") is False
@@ -1100,6 +1092,70 @@ class Workflow:
             self._record_local_audit(run, final, metadata)
             return self._update_run(run_dir, status=TaskStatus.COMPLETED)
 
+    @staticmethod
+    def _trusted_external_watermark(metadata: Mapping[str, object], run: RunRecord) -> bool | None:
+        proof = metadata.get("server_response_proof")
+        if (
+            isinstance(proof, Mapping)
+            and proof.get("source") == "authenticated_client_query"
+            and proof.get("task_id") == run.video_task_id
+            and proof.get("external_task_id") == run.video_external_id
+            and proof.get("watermark_enabled") is False
+        ):
+            return False
+        return None
+
+    def resume_local_validation(self, sku: str) -> RunRecord:
+        """Complete an externally imported candidate using only persisted local evidence."""
+        run_dir = self._find_latest_run(sku)
+        if run_dir is None:
+            raise WorkflowError("该款号没有可本地恢复的任务")
+        with _locked(run_dir / ".workflow.lock"):
+            run = self._load_run(run_dir)
+            metadata = self._read_metadata(run_dir)
+            transaction = metadata.get("download_transaction")
+            if (
+                metadata.get("external_provider") not in {"mcp", "api"}
+                or metadata.get("stage") != "validation_pending"
+                or not isinstance(transaction, Mapping)
+                or transaction.get("status") != "downloaded"
+            ):
+                raise WorkflowError("没有等待本地恢复的外部结果候选")
+            if self._trusted_external_watermark(metadata, run) is not False:
+                raise WorkflowError("服务端无水印证明缺失或未知；候选保留待处理")
+            review = metadata.get("watermark_review")
+            candidate, final = self._download_paths(run_dir, run.sku, transaction)
+            self._assert_owned_download_file(candidate, run_dir, transaction)
+            if (
+                not isinstance(review, Mapping)
+                or review.get("status") != "verified_no_watermark"
+                or review.get("candidate_sha256") != _sha256_file_stable(candidate)
+                or review.get("video_task_id") != run.video_task_id
+                or review.get("video_external_id") != run.video_external_id
+            ):
+                raise WorkflowError("缺少绑定候选 SHA 的人工无水印复核；候选保留")
+            validation = self._validate_video(candidate, watermark_verified=True)
+            report = {
+                "validated": True, "watermark_verification": "verified_no_watermark",
+                "candidate": candidate.name, "size_bytes": candidate.stat().st_size,
+                "sha256": _sha256_file_stable(candidate), "video_task_id": run.video_task_id,
+                "video_external_id": run.video_external_id, "validation": validation,
+                "source": "local_external_result",
+            }
+            self._write_exclusive(run_dir / _VIDEO_REPORT_NAME, _json_bytes(report))
+            transaction.update({"status": "validated", "validation": validation})
+            metadata.update({"stage": "validated", "download_transaction": transaction, "video_report": report})
+            self._write_metadata(run_dir, metadata)
+            if final.parent != run_dir:
+                self._ensure_output_directory(final.parent)
+            self._publish_video_candidate(candidate, final)
+            self._assert_owned_download_file(final, run_dir, transaction)
+            transaction.update({"status": "published", "final": final.name})
+            metadata.update({"stage": "complete", "download_transaction": transaction})
+            self._write_metadata(run_dir, metadata)
+            self._record_local_audit(run, final, metadata)
+            return self._update_run(run_dir, status=TaskStatus.COMPLETED)
+
     def resume(self, sku: str) -> RunRecord:
         run_dir = self._find_latest_run(sku)
         if run_dir is None:
@@ -1110,12 +1166,14 @@ class Workflow:
                 raise WorkflowError("续查期间出现了更新任务，请重新选择该款号最近任务")
             run = self._load_run(run_dir)
             metadata = self._read_metadata(run_dir)
-            if (
-                metadata.get("external_provider") in {"mcp", "api"}
-                and metadata.get("stage") == "external_video_processing"
-            ):
+            if metadata.get("external_provider") in {"mcp", "api"} and metadata.get("stage") == "validation_pending":
+                raise WorkflowError("外部结果仅允许纯本地 resume-local-validation 恢复；不会发起 API 查询")
+            if metadata.get("external_provider") in {"mcp", "api"} and metadata.get("stage") == "external_video_processing":
+                if metadata.get("external_provider") == "api":
+                    self._query_video_external(run, run.video_external_id)
+                    return self.store.load(run_dir)
                 raise WorkflowError(
-                    "外部任务已登记；请用 complete-external-task 导入本地结果，不会切换接口续查"
+                    "外部任务已登记；请用 complete-external-task 导入本地结果，不会自动查询或重新提交"
                 )
             if run.status in {TaskStatus.COMPLETED, TaskStatus.FAILED}:
                 return run
@@ -1939,6 +1997,16 @@ class Workflow:
         result = self._as_video(remote)
         if result.external_task_id != external_id:
             raise WorkflowError("可灵视频查询编号与本地 external_task_id 不一致，已停止恢复")
+        if type(result.watermark_enabled) is bool:
+            metadata = self._read_metadata(run.run_dir)
+            metadata["server_response_proof"] = {
+                "source": "authenticated_client_query",
+                "task_id": result.task_id or run.video_task_id,
+                "external_task_id": result.external_task_id,
+                "watermark_enabled": result.watermark_enabled,
+                "recorded_at": self._now_iso(),
+            }
+            self._write_metadata(run.run_dir, metadata)
         self._record_processing_step(
             run=run,
             role="query",
@@ -1962,6 +2030,16 @@ class Workflow:
             )
             raise WorkflowError("无法安全查询可灵视频任务；保留本地状态供后续续查") from None
         result = self._as_video(remote)
+        if type(result.watermark_enabled) is bool:
+            metadata = self._read_metadata(run.run_dir)
+            metadata["server_response_proof"] = {
+                "source": "authenticated_client_query",
+                "task_id": result.task_id,
+                "external_task_id": result.external_task_id or run.video_external_id,
+                "watermark_enabled": result.watermark_enabled,
+                "recorded_at": self._now_iso(),
+            }
+            self._write_metadata(run.run_dir, metadata)
         self._record_processing_step(
             run=run,
             role="query",
@@ -3095,7 +3173,6 @@ class Workflow:
                 exception=exception,
                 sku=run.sku,
                 version=run.run_dir.name if re.fullmatch(r"v\d{3,6}", run.run_dir.name) else None,
-                prompt_sha256=run.prompt_sha256,
             )
         except Exception:
             raise WorkflowError("处理日志写入失败；本地任务已停止并保留当前状态") from None

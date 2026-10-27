@@ -341,6 +341,8 @@ def test_create_video_posts_payload_once_and_parses_safe_task_fields():
     assert json.loads(requests[0].content) == {
         "model_name": "kling-v3", "external_task_id": "video-run-1"
     }
+    assert "speed" not in json.loads(requests[0].content)
+    assert "fast" not in json.loads(requests[0].content).values()
     assert requests[0].headers["Authorization"] == "Bearer jwt-test"
     assert requests[0].extensions["timeout"] == {
         "connect": 30.0,

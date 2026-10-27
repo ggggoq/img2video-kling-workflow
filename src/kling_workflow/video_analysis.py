@@ -99,6 +99,8 @@ class VideoMetadata:
     person_orientation: str | None = None
     transitions: str | None = None
     final_conclusion: str | None = None
+    semantic_analysis_status: str = "semantic_pending"
+    semantic_review: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         result = asdict(self)
@@ -124,19 +126,14 @@ class VideoMetadata:
                 ]
             if not result["action_timeline"]:
                 result["action_timeline"] = [
-                    {"timestamp_seconds": timestamp, "action": "未知；待按联系表复核"}
+                    {"timestamp_seconds": timestamp, "action": "待人工语义分析"}
                     for timestamp in self.sample_timestamps
                 ]
             if not result["shot_table"] and self.duration_seconds:
                 result["shot_table"] = _shot_table(self.duration_seconds, self.scene_boundaries)
-            for field_name, default in (
-                ("camera_angle", "未知；待按联系表复核"),
-                ("person_orientation", "未知；待按联系表复核"),
-                ("transitions", "未知；待按联系表复核"),
-                ("final_conclusion", "本地解码完整；语义结论待复核"),
-            ):
+            for field_name in ("camera_angle", "person_orientation", "transitions", "final_conclusion"):
                 if result[field_name] is None:
-                    result[field_name] = default
+                    result[field_name] = "待人工语义分析"
         return result
 
 
@@ -176,7 +173,8 @@ class AnalysisManifest:
             "videos": [
                 {
                     **video.to_dict(),
-                    "semantic_review": {field_name: "" for field_name in SEMANTIC_FIELDS},
+                    "semantic_analysis_status": video.semantic_analysis_status,
+                    "semantic_review": dict(video.semantic_review),
                 }
                 for video in self.videos
             ],
@@ -281,6 +279,7 @@ def _cached_metadata(
         "absolute_path", "file_size_bytes", "mtime_ns", "aspect_ratio", "decode_status",
         "key_frames", "action_timeline", "shot_table", "camera_angle",
         "person_orientation", "transitions", "final_conclusion",
+        "semantic_analysis_status", "semantic_review",
     }
     if not required <= set(cached) or cached.get("status") != "success":
         raise ValueError("incomplete video analysis cache record")
@@ -314,6 +313,8 @@ def _cached_metadata(
         person_orientation=str(cached["person_orientation"]),
         transitions=str(cached["transitions"]),
         final_conclusion=str(cached["final_conclusion"]),
+        semantic_analysis_status=str(cached["semantic_analysis_status"]),
+        semantic_review=dict(cached["semantic_review"]),
     )
     return record, sheet_bytes
 
@@ -391,14 +392,14 @@ def _analyze_video(
                 for item in samples
             ],
             action_timeline=[
-                {"timestamp_seconds": round(item[0], 3), "action": "未知；待按联系表复核"}
+                {"timestamp_seconds": round(item[0], 3), "action": "待人工语义分析"}
                 for item in samples
             ],
             shot_table=_shot_table(duration, boundaries),
-            camera_angle="未知；待按联系表复核",
-            person_orientation="未知；待按联系表复核",
-            transitions="未知；待按联系表复核",
-            final_conclusion="本地解码完整；语义结论待复核",
+            camera_angle="待人工语义分析",
+            person_orientation="待人工语义分析",
+            transitions="待人工语义分析",
+            final_conclusion="待人工语义分析",
         )
         # The index avoids collisions when two input files share a stem.
         record.contact_sheet = sheet_path

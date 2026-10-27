@@ -37,6 +37,8 @@ _ANALYSIS_FIELDS = frozenset(
         "person_orientation",
         "transitions",
         "final_conclusion",
+        "semantic_analysis_status",
+        "semantic_review",
     }
 )
 
@@ -45,6 +47,10 @@ _ANALYSIS_FIELDS = frozenset(
 class CacheLookup:
     hit: bool
     record: dict[str, object] | None = None
+
+    @property
+    def semantic_hit(self) -> bool:
+        return self.hit and isinstance(self.record, Mapping) and self.record.get("semantic_analysis_status") == "semantic_complete"
 
 
 class VideoAnalysisCache:
@@ -224,12 +230,29 @@ def _is_complete_record(record: object, expected_digest: str) -> bool:
         return False
     if record.get("decode_status") != "complete":
         return False
+    semantic_status = record.get("semantic_analysis_status")
+    semantic_review = record.get("semantic_review")
+    if semantic_status not in {"semantic_pending", "semantic_complete"} or not isinstance(semantic_review, Mapping):
+        return False
     if not all(isinstance(record.get(field), list) for field in (
         "key_frames", "action_timeline", "shot_table"
     )):
         return False
     for field in ("camera_angle", "person_orientation", "transitions", "final_conclusion"):
         if not isinstance(record.get(field), str) or not record[field].strip():
+            return False
+    if semantic_status == "semantic_complete":
+        required = {"动作时间轴", "分镜表", "镜头角度", "人物朝向", "衔接", "最终结论"}
+        if set(semantic_review) != required or any(
+            not isinstance(value, (str, list, dict)) or not value
+            or "待人工语义分析" in str(value) or "待复核" in str(value)
+            for value in semantic_review.values()
+        ):
+            return False
+        if any(
+            "待人工语义分析" in str(record[field]) or "待复核" in str(record[field])
+            for field in ("action_timeline", "shot_table", "camera_angle", "person_orientation", "transitions", "final_conclusion")
+        ):
             return False
     for field in ("sample_timestamps", "scene_boundaries"):
         values = record[field]

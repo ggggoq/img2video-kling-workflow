@@ -185,7 +185,6 @@ class ProcessingLog:
         exception: str = "",
         sku: str | None = None,
         version: str | None = None,
-        prompt_sha256: str | None = None,
     ) -> None:
         """Append a bounded outcome record without request content or hidden reasoning."""
         if self._finished:
@@ -229,10 +228,6 @@ class ProcessingLog:
             if safe_version is None:
                 raise ProcessingLogError("invalid processing log version context")
             entry["version"] = safe_version
-        if prompt_sha256 is not None:
-            if not re.fullmatch(r"[0-9a-f]{64}", prompt_sha256):
-                raise ProcessingLogError("invalid processing log prompt context")
-            entry["prompt_sha256"] = prompt_sha256
         try:
             _write_all(self._handle, _encode_entry(entry))
             os.fsync(self._handle)

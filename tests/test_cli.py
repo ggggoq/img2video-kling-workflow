@@ -368,7 +368,6 @@ def test_external_task_cli_requires_current_confirmation_and_uses_offline_workfl
             "register-external-task", "--sku", "KF1", "--version", "v001",
             "--prompt-sha", "a" * 64, "--task-id", "mcp-task-1",
             "--external-task-id", "mcp-external-1", "--provider", "mcp",
-                "--watermark-enabled", "false",
             "--confirm-paid-request",
         ],
     )
@@ -384,7 +383,6 @@ def test_external_task_cli_requires_current_confirmation_and_uses_offline_workfl
                 "sku": "KF1", "version": "v001", "prompt_sha256": "a" * 64,
                 "task_id": "mcp-task-1", "external_task_id": "mcp-external-1",
                 "provider": "mcp", "paid_confirmation": True,
-                "watermark_enabled": False,
             }
         )
     ]
@@ -418,6 +416,21 @@ def test_external_result_cli_uses_local_path_without_credentials_or_client(cli_e
     assert cli_env[6]["offline_workflows"] == 1
     assert cli_env[6]["local_validation_workflows"] == 1
     assert cli_env[6]["stores"] == cli_env[6]["clients"] == 0
+
+
+def test_external_registration_cli_has_no_self_asserted_watermark_flag(cli_env, capsys):
+    result = invoke(
+        cli_env,
+        [
+            "register-external-task", "--sku", "KF1", "--version", "v001",
+            "--prompt-sha", "a" * 64, "--task-id", "mcp-task-1",
+            "--external-task-id", "mcp-external-1", "--provider", "mcp",
+            "--watermark-enabled", "false", "--confirm-paid-request",
+        ],
+    )
+    captured = capsys.readouterr()
+    assert result == 2
+    assert not any(call[0] == "register_external_task" for call in cli_env[5].calls)
 
 
 def test_unknown_command_has_one_safe_chinese_error_without_traceback(cli_env, capsys):

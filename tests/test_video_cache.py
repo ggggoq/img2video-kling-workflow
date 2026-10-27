@@ -51,11 +51,14 @@ def test_cache_hit_reuses_record_without_constructing_decoder_and_invalidates_di
         "person_orientation": "未知",
         "transitions": "未知",
         "final_conclusion": "结构化证据已记录",
+        "semantic_analysis_status": "semantic_pending",
+        "semantic_review": {},
     }
     entry_path = cache.store(record, "analysis-v1", {"interval": 0.25})
 
     lookup = cache.load(source, "analysis-v1", {"interval": 0.25})
     assert lookup.hit is True
+    assert lookup.semantic_hit is False
     assert lookup.record["duration_seconds"] == 4.0
 
     source.write_bytes(b"changed content")
@@ -92,6 +95,7 @@ def test_cache_miss_when_any_full_evidence_contract_field_is_missing(tmp_path):
         "shot_table": [{"start": 0.0, "end": 4.0}], "camera_angle": "未知",
         "person_orientation": "未知", "transitions": "未知",
         "final_conclusion": "结构化证据已记录",
+        "semantic_analysis_status": "semantic_pending", "semantic_review": {},
     }
     cache = VideoAnalysisCache(tmp_path / "cache")
     entry = cache.store(record, "v1", {})
@@ -137,3 +141,69 @@ def test_cached_analysis_manifest_does_not_construct_decoder_on_repeat(tmp_path)
     assert manifest.videos[0].status == "success"
     assert "action_templates" not in manifest.to_dict()
     assert len(first_calls) == 1
+    row = manifest.to_dict()["videos"][0]
+    assert row["semantic_analysis_status"] == "semantic_pending"
+    assert row["semantic_review"] == {}
+
+
+def test_cache_does_not_treat_semantic_placeholders_as_complete(tmp_path):
+    from kling_workflow.video_cache import VideoAnalysisCache
+
+    source = tmp_path / "action.mp4"
+    source.write_bytes(b"stable")
+    sheet = tmp_path / "sheet.png"
+    sheet.write_bytes(contact_sheet_bytes())
+    record = {
+        "path": str(source), "absolute_path": str(source.resolve()), "status": "success",
+        "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "backend_name": "offline", "frame_count": 4, "fps": 1.0, "width": 48,
+        "height": 32, "duration_seconds": 4.0, "sample_timestamps": [0.0, 1.0],
+        "scene_boundaries": [], "contact_sheet": str(sheet),
+        "file_size_bytes": source.stat().st_size, "mtime_ns": source.stat().st_mtime_ns,
+        "aspect_ratio": 1.5, "decode_status": "complete", "key_frames": [0.0],
+        "action_timeline": [{"time": 0.0, "action": "未知；待按联系表复核"}],
+        "shot_table": [{"start": 0.0, "end": 4.0}], "camera_angle": "未知；待按联系表复核",
+        "person_orientation": "未知；待按联系表复核", "transitions": "未知；待按联系表复核",
+        "final_conclusion": "本地解码完整；语义结论待复核",
+        "semantic_analysis_status": "semantic_complete",
+        "semantic_review": {"动作时间轴": "未知；待按联系表复核"},
+    }
+    cache = VideoAnalysisCache(tmp_path / "cache")
+    with pytest.raises(ValueError):
+        cache.store(record, "v1", {})
+
+
+def test_semantic_cache_hit_requires_all_structured_review_fields(tmp_path):
+    from kling_workflow.video_cache import VideoAnalysisCache
+
+    source = tmp_path / "action.mp4"
+    source.write_bytes(b"stable")
+    sheet = tmp_path / "sheet.png"
+    sheet.write_bytes(contact_sheet_bytes())
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    review = {
+        "动作时间轴": [{"time": 0.0, "action": "正面站立"}],
+        "分镜表": [{"start": 0.0, "end": 4.0}],
+        "镜头角度": "固定平视",
+        "人物朝向": "正面转向右侧",
+        "衔接": "连续镜头",
+        "最终结论": "动作可复用",
+    }
+    record = {
+        "path": str(source), "absolute_path": str(source.resolve()), "status": "success",
+        "sha256": digest, "backend_name": "offline", "frame_count": 4, "fps": 1.0,
+        "width": 48, "height": 32, "duration_seconds": 4.0,
+        "sample_timestamps": [0.0, 1.0], "scene_boundaries": [],
+        "contact_sheet": str(sheet), "file_size_bytes": source.stat().st_size,
+        "mtime_ns": source.stat().st_mtime_ns, "aspect_ratio": 1.5,
+        "decode_status": "complete", "key_frames": [0.0],
+        "action_timeline": review["动作时间轴"], "shot_table": review["分镜表"],
+        "camera_angle": review["镜头角度"], "person_orientation": review["人物朝向"],
+        "transitions": review["衔接"], "final_conclusion": review["最终结论"],
+        "semantic_analysis_status": "semantic_complete", "semantic_review": review,
+    }
+    cache = VideoAnalysisCache(tmp_path / "cache")
+    cache.store(record, "v1", {})
+    lookup = cache.load(source, "v1", {})
+    assert lookup.hit is True
+    assert lookup.semantic_hit is True

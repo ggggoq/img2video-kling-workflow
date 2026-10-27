@@ -1,0 +1,26 @@
+import json
+
+import pytest
+
+from kling_workflow.processing_log import ProcessingLog
+
+
+def test_processing_log_api_rejects_prompt_hash_and_never_serializes_it(tmp_path):
+    log = ProcessingLog.start(
+        tmp_path, command="run", network_mode="offline", paid_authorization_present=False
+    )
+    path = log.path
+    try:
+        with pytest.raises(TypeError):
+            log.record_step(
+                model="local", role="download", reason="本地复核",
+                result="pending", evidence="SHA 已核对", prompt_sha256="a" * 64,
+            )
+        log.record_step(
+            model="local", role="download", reason="本地复核",
+            result="pending", evidence="SHA 已核对",
+        )
+    finally:
+        log.finish(status="success", exit_code=0)
+    assert "prompt_sha256" not in path.read_text(encoding="utf-8")
+    assert all("prompt_sha256" not in row for row in map(json.loads, path.read_text(encoding="utf-8").splitlines()))

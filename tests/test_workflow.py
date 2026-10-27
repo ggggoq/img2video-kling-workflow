@@ -1377,7 +1377,7 @@ def test_gemini_style_generation_publishes_only_to_pending_then_explicitly_appro
     assert approved.read_bytes() == pending.read_bytes()
 
 
-def test_external_mcp_task_uses_local_version_prompt_hash_and_pending_gate(project, tmp_path):
+def test_external_api_task_uses_local_version_prompt_hash_and_pending_gate(project, tmp_path):
     sku = "KF3"
     sku_dir = project.root / "01_素材库" / sku
     sku_dir.mkdir(parents=True)
@@ -1406,8 +1406,7 @@ def test_external_mcp_task_uses_local_version_prompt_hash_and_pending_gate(proje
         task_id="mcp-task-001",
         external_task_id="mcp-external-001",
         paid_confirmation=True,
-        provider="mcp",
-        watermark_enabled=False,
+        provider="api",
     )
 
     assert registered.status is TaskStatus.VIDEO_PROCESSING
@@ -1415,24 +1414,39 @@ def test_external_mcp_task_uses_local_version_prompt_hash_and_pending_gate(proje
     assert registered.video_task_id == "mcp-task-001"
     assert registered.video_external_id == "mcp-external-001"
     metadata = project.workflow._read_metadata(run_dir)
-    assert metadata["external_provider"] == "mcp"
+    assert metadata["external_provider"] == "api"
     assert metadata["prompt_sha256"] == saved.prompt_sha256
     assert "download_url" not in json.dumps(metadata)
-    with pytest.raises(WorkflowError, match="complete-external-task"):
-        project.workflow.resume(sku)
-    assert project.client.query_video_calls == []
+    assert project.workflow._trusted_external_watermark(
+        {"watermark_enabled": False}, registered
+    ) is None
+    # Only an authenticated client query can supply server watermark proof; the
+    # imported media itself remains unknown until human review.
+    project.client.video_query_response = RemoteVideo(
+        "mcp-task-001", "succeed", external_task_id="mcp-external-001",
+        watermark_enabled=False,
+    )
+    project.workflow.resume(sku)
+    assert project.client.query_video_calls == [(None, "mcp-external-001")]
+    project.workflow.validator = lambda path, **kwargs: {
+        "ok": True, "errors": [], "duration_seconds": 8.0,
+        "aspect_ratio": "0.66666667:1",
+    }
 
     external_video = tmp_path / "mcp-result.mp4"
     external_video.write_bytes(b"offline MCP result bytes")
-    completed = project.workflow.complete_external_task(
-        sku=sku,
-        version="v001",
-        task_id="mcp-task-001",
-        video_path=external_video,
-    )
+    with pytest.raises(WorkflowError, match="水印验证状态未知"):
+        project.workflow.complete_external_task(
+            sku=sku, version="v001", task_id="mcp-task-001", video_path=external_video,
+        )
+    assert project.workflow._read_metadata(run_dir)["stage"] == "validation_pending"
+    review = project.workflow.verify_no_watermark(run_dir, evidence="逐帧人工复核确认无水印")
+    assert review["status"] == "verified_no_watermark"
+    completed = project.workflow.resume_local_validation(sku)
 
     pending = project.root / "02_待审核" / sku / "v001.mp4"
     assert completed.status is TaskStatus.COMPLETED
+    assert (run_dir / "视频校验.json").is_file()
     assert pending.read_bytes() == external_video.read_bytes()
     assert project.creds.read_count == 0
     assert project.client.create_video_calls == []

@@ -1,0 +1,38 @@
+{
+  "scope": "JF96463785 group03 v3007 offline only",
+  "runs": [
+    {
+      "pass": "first",
+      "wall_seconds": 3.525,
+      "run_id": "r20261105T081707-301c53f83d164965",
+      "status": "prepared",
+      "preparation_seconds": 3.063,
+      "cache_hits": 0,
+      "cache_checks": 6,
+      "paid_ready": false,
+      "reports": {
+        "json": "F:\\桌面 历史资料\\个人资料总\\gggpt\\项目\\02图生视频-可灵\\.model_tests\\runs\\r20261105T081707-301c53f83d164965\\report-3roedh8y\\summary.json",
+        "csv": "F:\\桌面 历史资料\\个人资料总\\gggpt\\项目\\02图生视频-可灵\\.model_tests\\runs\\r20261105T081707-301c53f83d164965\\report-3roedh8y\\summary.csv",
+        "markdown": "F:\\桌面 历史资料\\个人资料总\\gggpt\\项目\\02图生视频-可灵\\.model_tests\\runs\\r20261105T081707-301c53f83d164965\\report-3roedh8y\\summary.md"
+      }
+    },
+    {
+      "pass": "repeat",
+      "wall_seconds": 0.589,
+      "run_id": "r20261105T081711-1ea59353b4bf4cba",
+      "status": "prepared",
+      "preparation_seconds": 0.25,
+      "cache_hits": 5,
+      "cache_checks": 5,
+      "paid_ready": false,
+      "reports": {
+        "json": "F:\\桌面 历史资料\\个人资料总\\gggpt\\项目\\02图生视频-可灵\\.model_tests\\runs\\r20261105T081711-1ea59353b4bf4cba\\report-5rhg62q6\\summary.json",
+        "csv": "F:\\桌面 历史资料\\个人资料总\\gggpt\\项目\\02图生视频-可灵\\.model_tests\\runs\\r20261105T081711-1ea59353b4bf4cba\\report-5rhg62q6\\summary.csv",
+        "markdown": "F:\\桌面 历史资料\\个人资料总\\gggpt\\项目\\02图生视频-可灵\\.model_tests\\runs\\r20261105T081711-1ea59353b4bf4cba\\report-5rhg62q6\\summary.md"
+      }
+    }
+  ],
+  "network_connection_attempts": 0,
+  "generation_submitted": false,
+  "source_bytes_unchanged": true
+}

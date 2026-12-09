@@ -1,0 +1,37 @@
+subject_definitions:
+<Subject 1> is the girl in <Picture 1>: about eight, long wavy dark hair with small clips, a calm smile.
+<Subject 2> is her outfit in <Picture 1>, <Picture 2>: pastel-pink quilted hooded puffer, square quilting, a grey teddy-bear appliqué on her left chest pocket, five pale snaps, two flap pockets; beige-and-pink plaid pleated skirt; white knee socks; white furry snow boots; a small white pom bag; its back in <Picture 4> is plain pink with the same quilting.
+<Subject 3> is the setting in <Picture 1>: a concrete pillar and wall, a glass door reflecting the street, grey concrete floor, low stone steps at the right, a green plant.
+<Subject 4> is the motion of <Video 1>, 0.0-4.9 s: rhythm, walking cadence, turn direction.
+<Picture 3> is the storyboard for [Shot 1], 0.0-10.0 s.
+<Audio 1> is the sync track of <Video 1>.
+
+summary:
+[reference generation + audio reference] One continuous ten-second vertical shot of <Subject 1> in <Subject 3> wearing <Subject 2>, following <Subject 4> for 4.9 s then <Picture 3>.
+
+retention_analysis:
+<Subject 1>: fully_preserved - face, wavy hair, clips.
+<Subject 2>: fully_preserved - bear appliqué, snaps, quilting, plaid skirt, socks, boots, bag.
+<Subject 3>: fully_preserved - pillar, glass door, floor, steps, plant.
+<Subject 4>: partially_preserved - cadence and turn reused; its mint tracksuit, white cap, easel and studio dropped.
+<Picture 3>: partially_preserved - pose timing reused; its outfit and studio dropped.
+<Audio 1>: reference - ambience only.
+
+detailed_description:
+Handheld phone footage, soft daylight with a cool cast. [Shot 1] Full-body vertical frame, head to shoes, in <Subject 3> wearing <Subject 2>. Handheld phone camera, not a tripod: faint tremor, wrist drift, slight roll; never a push-in, zoom, cut or second shot. Reflections slide across the glass door; she never sits on the steps or leans on the pillar.
+00:00.000 Facing lens, arms hanging, weight even.
+00:00.800 Shoulders lead, she turns right away from the lens.
+00:02.000 Full back, walking two steps, the plain pink back of <Picture 4>.
+00:03.200 Still walking, arms swinging, hair moving.
+00:04.400 She stops, head dipping slightly.
+00:05.600 Her head turns back over her shoulder toward the lens.
+00:06.800 She turns fully round to the lens, coat swinging.
+00:08.000 Right hand tucks a strand of hair behind her ear.
+00:09.200 The hand drops, smile held to 00:10.000.
+The turn happens exactly twice, one at each end; the hair tuck once; nothing repeats a third time or pads the middle. Only she is present: no second person, face swap, outfit change, fused or extra limb. <Subject 2> identical throughout.
+
+overall_soundscape:
+Quiet street corner, faint footsteps, light traffic.
+
+non_diegetic_music:
+N/A

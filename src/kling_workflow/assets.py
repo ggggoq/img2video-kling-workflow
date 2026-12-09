@@ -87,6 +87,10 @@ def classify_current_sku_files(folder: str | Path) -> dict[str, list[object]]:
         suffix = path.suffix.casefold()
         is_image = suffix in image_suffixes
         is_video = suffix in video_suffixes
+        if not is_image and not is_video:
+            detected = detect_media_kind(path)
+            is_image = detected == "image"
+            is_video = detected == "video"
         if is_image and any(token in name for token in ("正面", "前片", "front")):
             result["garment_front"].append(path)
         elif is_image and any(token in name for token in ("背面", "后背", "背影", "back")):
@@ -239,20 +243,30 @@ def scan_project_materials(
             if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
                 raise AssetError(f"素材必须是款号文件夹内的普通文件：{raw_name}")
             suffix = path.suffix.lower()
-            if suffix not in _PROJECT_MEDIA_SUFFIXES:
-                raise AssetError(f"素材类型不支持：{raw_name}")
-            if role in _PROJECT_IMAGE_ROLES and suffix not in ALLOWED_SOURCE_SUFFIXES:
+            # Conventional suffixes remain a cheap compatibility path for
+            # older offline fixtures; every non-conventional suffix is
+            # classified from its bytes, so the user is not limited to a
+            # fixed extension list in real projects.
+            if suffix in ALLOWED_SOURCE_SUFFIXES:
+                media_kind = "image"
+            elif suffix in ALLOWED_VIDEO_SUFFIXES:
+                media_kind = "video"
+            else:
+                media_kind = detect_media_kind(path)
+            if media_kind is None:
+                raise AssetError(f"素材无法识别为可解码图片或视频：{raw_name}")
+            if role in _PROJECT_IMAGE_ROLES and media_kind != "image":
                 raise AssetError(f"{role}只能映射图片：{raw_name}")
-            if role == _PROJECT_SCENE_ROLE and suffix not in ALLOWED_SOURCE_SUFFIXES | {".mp4", ".mov"}:
+            if role == _PROJECT_SCENE_ROLE and media_kind not in {"image", "video"}:
                 raise AssetError(f"{role}只能映射图片或视频：{raw_name}")
-            if role == "动作参考视频" and suffix not in {".mp4", ".mov"}:
-                raise AssetError(f"动作参考视频只能映射 MP4 或 MOV：{raw_name}")
+            if role == "动作参考视频" and media_kind != "video":
+                raise AssetError(f"动作参考视频必须是可解码视频：{raw_name}")
             if resolved in seen:
                 raise AssetError(f"同一素材重复映射：{seen[resolved]} 与 {role}")
             seen[resolved] = role
             if role in _PROJECT_IMAGE_ROLES:
                 images.append(_inspect_image(path, role))
-            elif role == _PROJECT_SCENE_ROLE and suffix in ALLOWED_SOURCE_SUFFIXES:
+            elif role == _PROJECT_SCENE_ROLE and media_kind == "image":
                 images.append(_inspect_image(path, role))
             elif role == _PROJECT_SCENE_ROLE:
                 scene_videos.append(path)
@@ -264,15 +278,39 @@ def scan_project_materials(
     declared_media_names = {
         name for names in declared_mapping.values() for name in names
     }
-    all_media = {
-        path.resolve()
-        for path in folder.rglob("*")
-        if path.is_file() and path.suffix.lower() in _PROJECT_MEDIA_SUFFIXES
-    }
+    # Numbered reference groups live in direct child directories of the SKU
+    # folder.  Their files are intentionally out of scope here; the selected
+    # group manifest binds only the normalized files for the current task.
     declared_media = {
         (folder / name).resolve(strict=False)
         for name in declared_media_names
     }
+    all_media: set[Path] = set()
+    normalized_project_name = re.compile(
+        re.escape(sku) + r"_(?:主参考图|服装细节(?:_[^_]+)?|场景参考|动作参考)(?:_\d+)?$"
+    )
+    for path in folder.iterdir():
+        if not path.is_file() or path.name in {"需求.txt", "审核标准.txt"}:
+            continue
+        resolved = path.resolve()
+        if (
+            reference_files is not None
+            and resolved not in declared_media
+            and normalized_project_name.fullmatch(path.stem)
+        ):
+            # Other imported numbered groups share one SKU directory.  Their
+            # normalized copies remain on disk but are outside this group's
+            # selected manifest and must not be treated as current inputs.
+            continue
+        # Only media files participate in the unmapped-material gate.  A SKU
+        # folder may also contain ordinary workflow text (for example
+        # 修改反馈.txt); treating every file as a media input would make
+        # versioned modification flows fail before they can read that text.
+        # Unknown extensions are still accepted when their bytes decode as an
+        # image or video, so this does not reintroduce an extension whitelist.
+        kind = None if path.suffix.lower() in _PROJECT_MEDIA_SUFFIXES else detect_media_kind(path)
+        if kind is not None or path.suffix.lower() in _PROJECT_MEDIA_SUFFIXES:
+            all_media.add(resolved)
     unmapped = sorted(all_media - declared_media, key=lambda item: str(item).casefold())
     if unmapped:
         names = "、".join(path.relative_to(resolved_folder).as_posix() for path in unmapped)
@@ -328,15 +366,26 @@ def scan_sku_images(paths: ProjectPaths, sku: str) -> tuple[ImageAsset, ...]:
     except OSError as exc:
         raise AssetError(f"无法读取款号 {sku} 的参考图目录：{sku_dir}") from exc
 
+    detected = {
+        path: (
+            "image"
+            if path.suffix.lower() in ALLOWED_SOURCE_SUFFIXES
+            else "video"
+            if path.suffix.lower() in ALLOWED_VIDEO_SUFFIXES
+            else detect_media_kind(path)
+        )
+        for path in files
+    }
     unsupported = [
-        path for path in files
-        if path.suffix.lower() not in ALLOWED_SOURCE_SUFFIXES | ALLOWED_VIDEO_SUFFIXES
+        path
+        for path, kind in detected.items()
+        if kind is None and path.suffix.lower() not in ALLOWED_VIDEO_SUFFIXES
     ]
     if unsupported:
         names = "、".join(path.name for path in unsupported)
-        raise AssetError(f"款号 {sku} 含不支持的图片文件（仅支持 JPG、JPEG、PNG、WEBP）：{names}")
+        raise AssetError(f"款号 {sku} 含不支持或无法识别的图片或视频文件：{names}")
 
-    files = [path for path in files if path.suffix.lower() in ALLOWED_SOURCE_SUFFIXES]
+    files = [path for path in files if detected[path] == "image"]
     if not 2 <= len(files) <= 4:
         raise AssetError(f"款号 {sku} 必须有 2–4 张参考图；最多 4 张，不能静默丢弃图片")
 
@@ -350,16 +399,21 @@ def scan_sku_images(paths: ProjectPaths, sku: str) -> tuple[ImageAsset, ...]:
     )
 
 
-def prepare_api_images(assets: tuple[ImageAsset, ...], run_dir: Path) -> PreparedAssets:
+def prepare_api_images(
+    assets: tuple[ImageAsset, ...], run_dir: Path, *,
+    max_images: int = 4, allow_action_images: bool = False,
+) -> PreparedAssets:
     ordered = tuple(
         sorted(assets, key=lambda asset: (asset.path.name.casefold(), asset.path.name))
     )
     project_roles = any(asset.role in _PROJECT_IMAGE_ROLES for asset in ordered)
     min_images = 1 if project_roles else 2
-    if not min_images <= len(ordered) <= 4:
-        expected = "1–4" if project_roles else "2–4"
-        raise AssetError(f"款号必须有 {expected} 张参考图；最多 4 张")
+    if not min_images <= len(ordered) <= max_images:
+        expected = f"{min_images}–{max_images}"
+        raise AssetError(f"款号必须有 {expected} 张参考图；最多 {max_images} 张")
     allowed_roles = {"frontal", "reference", *_PROJECT_IMAGE_ROLES, _PROJECT_SCENE_ROLE}
+    if allow_action_images:
+        allowed_roles.add("动作参考图")
     if any(asset.role not in allowed_roles for asset in ordered):
         raise AssetError("参考图角色无效")
     fronts = [asset for asset in ordered if asset.role in {"frontal", "主参考图"}]
@@ -578,12 +632,8 @@ def _inspect_snapshot(path: Path, role: str, snapshot: bytes) -> ImageAsset:
     except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
         raise AssetError(f"图片无法读取或已损坏：{path}") from exc
 
-    expected_format = _FORMAT_BY_SUFFIX[path.suffix.lower()]
-    accepted_formats = {expected_format}
-    if path.suffix.lower() in {".jpg", ".jpeg"}:
-        accepted_formats.add("MPO")
-    if image_format not in accepted_formats:
-        raise AssetError(f"图片扩展名与图片格式不一致：{path}")
+    if not image_format:
+        raise AssetError(f"图片格式无法识别：{path}")
     if min(width, height) < MIN_SIDE:
         raise AssetError(f"图片边长不得小于 {MIN_SIDE} 像素：{path}")
     if orientation in {5, 6, 7, 8}:
@@ -633,18 +683,52 @@ def _make_api_copy(asset: ImageAsset) -> tuple[bytes, str]:
     if len(snapshot) > MAX_BYTES:
         return _compress_as_jpeg(image, asset.path), ".jpg"
 
-    if source_suffix == ".webp":
+    if source_suffix not in {".jpg", ".jpeg", ".png"}:
         try:
             buffer = io.BytesIO()
-            image.save(buffer, format="PNG", optimize=True)
+            output_format = (
+                "PNG"
+                if source_suffix == ".webp"
+                or "A" in image.getbands()
+                or image.mode in {"LA", "P"}
+                else "JPEG"
+            )
+            if output_format == "JPEG":
+                image = _to_rgb(image)
+            image.save(buffer, format=output_format, optimize=True)
             payload = buffer.getvalue()
         except OSError as exc:
             raise AssetError(f"无法将图片转换为 PNG：{asset.path}") from exc
         if len(payload) > MAX_BYTES:
             return _compress_as_jpeg(image, asset.path), ".jpg"
-        return payload, ".png"
+        return payload, ".png" if output_format == "PNG" else ".jpg"
 
     return snapshot, source_suffix
+
+
+def detect_media_kind(path: str | Path) -> str | None:
+    """Detect image/video by decodable content, independent of filename suffix."""
+
+    candidate = Path(path)
+    try:
+        with Image.open(candidate) as image:
+            image.verify()
+        return "image"
+    except (OSError, UnidentifiedImageError, Image.DecompressionBombError):
+        pass
+    try:
+        import cv2
+
+        capture = cv2.VideoCapture(str(candidate))
+        try:
+            if not capture.isOpened():
+                return None
+            ok, frame = capture.read()
+            return "video" if ok and frame is not None else None
+        finally:
+            capture.release()
+    except Exception:
+        return None
 
 
 def _compress_as_jpeg(image: Image.Image, source_path: Path) -> bytes:

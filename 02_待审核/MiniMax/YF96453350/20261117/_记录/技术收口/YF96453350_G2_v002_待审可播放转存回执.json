@@ -1,0 +1,11 @@
+{
+  "sku": "YF96453350",
+  "group": 2,
+  "version": "v002",
+  "state": "pending_review_only",
+  "direct": "02_待审核\\MiniMax\\YF96453350\\20261117\\00_直接看成片\\YF96453350_G2_v002_待审核_同组原音.mp4",
+  "direct_sha256": "f9f58344ad5f222f9a94e4c19fa789bcf7bc43bf325caf91f0d9124f0d40a112",
+  "history": "02_待审核\\MiniMax\\YF96453350\\20261117\\_记录\\时长门禁历史\\YF96453350_G2_v002_原片时长未收口_历史静音审片.mp4",
+  "history_sha256": "53e954299620102153b5eb3327457f67b75ec0564ed12ca4450337db57e946fb",
+  "technical_receipt": "02_待审核\\MiniMax\\YF96453350\\20261117\\_记录\\技术收口\\YF96453350_G2_v002_技术收口核验.json"
+}

@@ -1,0 +1,34 @@
+subject_definitions:
+<Subject 1> is the girl in <Picture 1>: about eight, long dark hair, a pink ribbed knit beanie, a soft smile.
+<Subject 2> is her outfit in <Picture 1>, <Picture 2>: pastel-pink quilted hooded puffer, square quilting, a grey teddy-bear appliqué on her left chest pocket, five pale snaps, two flap pockets; grey pleated skirt; dark-grey leggings; ribbed pink leg warmers; pink snow boots; its back in <Picture 4> is plain pink with the same quilting.
+<Subject 3> is the setting in <Picture 1>: a paved footpath between tall trees with white-painted trunks, autumn leaves on the slabs, soft overcast light.
+<Subject 4> is the motion of <Video 1>, 0.0-3.5 s: rhythm, step cadence, weight shift.
+<Picture 3> is the storyboard for [Shot 1], 0.0-10.0 s.
+<Audio 1> is the sync track of <Video 1>.
+
+summary:
+[reference generation + audio reference] One continuous ten-second vertical shot of <Subject 1> in <Subject 3> wearing <Subject 2>, following <Subject 4> for 3.5 s then <Picture 3>.
+
+retention_analysis:
+<Subject 1>: fully_preserved - face, beanie, hair.
+<Subject 2>: fully_preserved - bear appliqué, snaps, quilting, skirt, leggings, leg warmers, boots.
+<Subject 3>: fully_preserved - path, slabs, trunks, leaves, light.
+<Subject 4>: partially_preserved - cadence and weight shift reused; its red coat, beret and Christmas street dropped.
+<Picture 3>: partially_preserved - pose timing reused; its outfit and street dropped.
+<Audio 1>: reference - ambience only.
+
+detailed_description:
+Handheld phone footage, soft overcast daylight. [Shot 1] Full-body vertical frame, head to shoes, in <Subject 3> wearing <Subject 2>. Handheld phone camera, not a tripod: faint tremor, wrist drift, slight roll; never a push-in, zoom, cut or second shot. Leaves keep falling and the branches move; she never sits or crouches.
+00:00.000 Facing lens, right hand resting at the edge of her beanie.
+00:01.800 The hand drops and she eases sideways, arms low.
+00:03.600 She walks two steps toward the lens, arms swinging.
+00:05.400 One more step, chin up, leaves drifting past.
+00:07.000 She stops square to the lens, arms at her sides.
+00:08.600 Right hand rises to the beanie for one light press; smile to 00:10.000.
+The hand-to-beanie happens exactly twice, at the opening and at 00:08.600; the walk once; nothing repeats a third time or pads the middle. Only she is present: no second person, face swap, outfit change, fused or extra limb. <Subject 2> identical throughout.
+
+overall_soundscape:
+Quiet autumn park, rustling leaves, faint distant traffic.
+
+non_diegetic_music:
+N/A

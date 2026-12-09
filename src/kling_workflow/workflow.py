@@ -15,6 +15,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
@@ -24,6 +25,7 @@ from .assets import (
     prepare_api_images,
     scan_project_materials,
     scan_sku_images,
+    detect_media_kind,
 )
 from .client import (
     DownloadTargetExists,
@@ -34,8 +36,23 @@ from .client import (
     RemoteVideo,
 )
 from .models import ProjectPaths, RunRecord, ShotPlan, TaskStatus
+from .mcp_retry import InMemoryAssetCache, McpRetryCoordinator, RetryScope
 from .local_audit import write_local_audit
-from .prompting import PromptError, build_video_payload, prompt_sha256, render_prompt_markdown
+from .prompting import (
+    PromptError,
+    _shot_total_duration,
+    build_video_payload,
+    prompt_sha256,
+    refresh_fixed_tail,
+    render_prompt_markdown,
+    validate_api_duration_contract,
+)
+from .media_audio import measure_audio, validate_audio
+from .scene_image_analysis import (
+    SceneImageAnalysisError,
+    analyze_scene_images,
+    scene_image_manifest_sha256,
+)
 from .task_store import TaskStore, _record_path, _validate_sku_segment
 from .video_analysis import (
     ANALYSIS_VERSION,
@@ -52,7 +69,11 @@ _METADATA_NAME = "workflow.json"
 _INPUT_NAME = "动作分镜分析-输入.json"
 _ANALYSIS_NAME = "动作分镜分析.md"
 _PROMPT_NAME = "可灵提示词.md"
+_FINAL_PROMPT_NAME = "可灵MCP提交提示词.txt"
 _VIDEO_REPORT_NAME = "视频校验.json"
+_AI_REVIEW_NAME = "ai_review.json"
+_AUDIO_GATE_NAME = "audio_gate.json"
+_REVIEW_SCHEMA_VERSION = 1
 _CACHE_NAME = "element-cache.json"
 _RUN_NAME = re.compile(r"^(?:\d{8}-\d{6}|v\d{3,})$")
 _CANDIDATE_NONCE = re.compile(r"^[0-9a-f]{32}$")
@@ -195,7 +216,7 @@ class Workflow:
                     project_materials = scan_project_materials(self.paths, sku)
             except (OSError, ValueError) as exc:
                 raise WorkflowError(_safe_text(str(exc)) or "款号素材检查失败") from None
-            assets = project_materials.images
+            assets = self._preparation_images(project_materials)
             video_source = sku_source
             action_video_paths = list(project_materials.action_videos)
             scene_video_paths = list(project_materials.scene_videos)
@@ -204,8 +225,8 @@ class Workflow:
                 reference_files = reference_group_record["reference_files"]
                 selected_images = {
                     name
-                    for role in ("主参考图", "服装细节参考", "场景参考")
-                    for name in reference_files[role]
+                    for role in ("主参考图", "服装细节参考", "场景参考", "动作参考图")
+                    for name in reference_files.get(role, [])
                 }
                 selected_videos = set(reference_files["动作参考视频"]) | set(
                     reference_files["场景参考"]
@@ -230,10 +251,28 @@ class Workflow:
             if project_materials is None:
                 raise WorkflowError("只有 01_素材库 款号目录支持按旧版本修改")
             modification_source = self._load_modification_source(sku, from_version)
-        if project_materials is not None and len(assets) < 2:
-            raise WorkflowError(
-                "可灵元素至少需要一张额外参考图；当前只有主参考图，已在离线分析阶段阻止"
-            )
+        scene_image_assets = tuple(
+            image for image in assets if image.role == "场景参考"
+        ) if project_materials is not None else ()
+        reference_group_id = (
+            str(reference_group_record["group_id"])
+            if reference_group_record is not None
+            else "flat-layout" if project_materials is not None else "legacy-flat-layout"
+        )
+        try:
+            scene_image_manifest = analyze_scene_images(
+                scene_image_assets,
+                sku=sku,
+                reference_group_id=reference_group_id,
+                allowed_root=video_source,
+                cache_root=self.paths.history / ".scene-image-cache",
+                required=False,
+            ) if scene_image_assets else None
+        except SceneImageAnalysisError as exc:
+            raise WorkflowError(_safe_text(str(exc)) or "场景参考图分析失败") from None
+        element_assets, excluded_element_assets = self._select_preparation_assets(
+            assets, project_materials, video_paths
+        )
         video_snapshot = (
             self._snapshot_reference_videos(video_source, video_paths)
             if video_paths
@@ -249,7 +288,7 @@ class Workflow:
         run_dir = Path(run.run_dir)
         try:
             self._assert_safe_run_dir(run_dir, sku)
-            prepared = prepare_api_images(assets, run_dir)
+            prepared = self._prepare_images(element_assets, run_dir)
             if video_paths:
                 if self._uses_default_video_analyzer:
                     manifest = self.video_analyzer(
@@ -266,8 +305,12 @@ class Workflow:
             else:
                 manifest = AnalysisManifest([])
                 manifest_value = manifest.to_dict()
+            audio_policy = self._reference_audio_policy({"video_manifest": manifest_value})
             payload = self._prepared_payload(prepared, manifest)
             payload["video_manifest"] = manifest_value
+            payload["audio_policy"] = audio_policy
+            if scene_image_manifest is not None:
+                payload["scene_image_manifest"] = scene_image_manifest
             if project_materials is not None:
                 payload["project_request_text"] = project_materials.request_text
                 payload["review_standard"] = project_materials.review_standard
@@ -282,6 +325,7 @@ class Workflow:
                     "source_layout": "gemini" if project_materials is not None else "legacy_sku",
                     "shots": None,
                     "analysis": None,
+                    "audio_policy": audio_policy,
                 }
             if project_materials is not None:
                 metadata["source_layout"] = "gemini"
@@ -296,12 +340,32 @@ class Workflow:
                     ],
                     "动作参考视频": [path.name for path in video_paths],
                 }
+                if excluded_element_assets:
+                    metadata["element_excluded_scene_references"] = [
+                        image.path.name for image in excluded_element_assets
+                    ]
+            if scene_image_manifest is not None:
+                scene_manifest_bytes = _json_bytes(scene_image_manifest)
+                self._write_exclusive(run_dir / "scene_image_manifest.json", scene_manifest_bytes)
+                metadata["scene_image_manifest_version"] = scene_image_manifest["analyzer_version"]
+                metadata["scene_image_manifest_sha256"] = scene_image_manifest_sha256(scene_image_manifest)
+                metadata["scene_image_manifest_path"] = "scene_image_manifest.json"
+                metadata["scene_image_reference_group_id"] = reference_group_id
             if reference_group_record is not None and reference_group_sha256 is not None:
                 metadata["reference_group_id"] = reference_group_record["group_id"]
                 metadata["reference_group_sha256"] = reference_group_sha256
                 metadata["reference_group_manifest"] = str(Path(reference_group).resolve())
+                source_folder = reference_group_record.get("source_folder")
+                if isinstance(source_folder, str):
+                    reference_folder_name = Path(source_folder).name
+                    try:
+                        _validate_sku_segment(reference_folder_name)
+                    except ValueError:
+                        raise WorkflowError("参考文件夹名称不适合安全归档") from None
+                    metadata["reference_folder_name"] = reference_folder_name
             if modification_source is not None:
                 metadata.update(modification_source)
+            self._finalize_preparation_metadata(metadata, run_dir)
             self._write_metadata(run_dir, metadata, create=True)
         except WorkflowError:
             raise
@@ -310,6 +374,35 @@ class Workflow:
         except Exception as exc:
             raise WorkflowError(f"离线素材准备失败（{type(exc).__name__}）") from None
         return run_dir
+
+    def _preparation_images(self, materials):
+        return materials.images
+
+    def _select_preparation_assets(self, assets, project_materials, video_paths):
+        element_assets, excluded = assets, ()
+        if project_materials is not None and len(element_assets) > 4:
+            scene_assets = tuple(image for image in element_assets if image.role == "场景参考")
+            candidate = tuple(image for image in element_assets if image.role != "场景参考")
+            if scene_assets and 2 <= len(candidate) <= 4:
+                element_assets, excluded = candidate, scene_assets
+            else:
+                raise WorkflowError(
+                    "当前参考组相关图片超过可灵元素上限，且无法安全排除场景参考图；已停止付费流程"
+                )
+        if project_materials is not None and len(element_assets) < 2:
+            raise WorkflowError(
+                "可灵元素至少需要一张额外参考图；当前只有主参考图，已在离线分析阶段阻止"
+            )
+        return element_assets, excluded
+
+    def _prepare_images(self, assets, run_dir):
+        return prepare_api_images(assets, run_dir)
+
+    def _finalize_preparation_metadata(self, metadata, run_dir):
+        """Provider hook before the offline preparation record is published."""
+
+    def _render_prompt_document(self, metadata, *args, **kwargs):
+        return render_prompt_markdown(*args, **kwargs)
 
     def approve(self, sku: str, version: str) -> dict[str, object]:
         """Copy one completed version to approved storage only after this explicit call."""
@@ -389,6 +482,9 @@ class Workflow:
         source_digest = _sha256_file_stable(source)
         if source_digest != expected_sha:
             raise WorkflowError("待审核视频 SHA-256 与生成校验记录不匹配")
+        # Hard release gates: measured audio must be audible and the candidate
+        # must carry a visual review bound to this exact file and prompt.
+        self._require_release_gates(run_dir, run, source, expected_sha, report)
         self._assert_owned_download_file(source, run_dir, transaction)
         payload = source.read_bytes()
         if not payload or hashlib.sha256(payload).hexdigest() != source_digest:
@@ -425,6 +521,152 @@ class Workflow:
             raise
         return result
 
+    def reject(self, sku: str, version: str, reason: str) -> dict[str, object]:
+        """Copy a human-rejected video and its reason into the review archive."""
+        try:
+            _validate_sku_segment(sku)
+        except (TypeError, ValueError):
+            raise WorkflowError("款号必须是有效的 Windows 单级目录名") from None
+        if not isinstance(version, str) or not re.fullmatch(r"v\d{3,}", version):
+            raise WorkflowError("版本号必须是 v001 或更高版本")
+        number = int(version[1:])
+        if number < 1 or version != f"v{number:03d}":
+            raise WorkflowError("版本号必须是 v001 或更高版本")
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 512:
+            raise WorkflowError("审核不通过原因必须是 1 到 512 字的简短说明")
+        _assert_no_sensitive_content(reason)
+        logger = getattr(self.processing_log, "record_rejection_archive", None)
+        if not callable(logger):
+            raise WorkflowError("归档前必须启用 06_处理日志安全记录")
+
+        run_dir = self._version_run_dir(sku, version)
+        run_dir = self._assert_safe_run_dir(run_dir, sku)
+        run = self._load_run(run_dir)
+        if run.status is not TaskStatus.COMPLETED:
+            raise WorkflowError("只有已完成并通过本地校验的待审核视频才能归档为审核不通过")
+        metadata = self._read_metadata(run_dir)
+        report = metadata.get("video_report")
+        transaction = metadata.get("download_transaction")
+        source = self._video_output_path(sku, version, run_dir)
+        if (
+            not isinstance(report, Mapping)
+            or report.get("validated") is not True
+            or report.get("watermark_verification") != "verified_no_watermark"
+            or not isinstance(transaction, Mapping)
+            or transaction.get("status") != "published"
+            or transaction.get("watermark_enabled") is not False
+            or transaction.get("planned_final") != source.name
+            or transaction.get("final") != source.name
+        ):
+            raise WorkflowError("生成校验或无水印证明缺失，不能归档此视频")
+        expected_sha = report.get("sha256")
+        if (
+            not isinstance(expected_sha, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_sha)
+            or transaction.get("sha256") != expected_sha
+            or report.get("size_bytes") != transaction.get("size_bytes")
+            or not _same_file_bytes(run_dir / _VIDEO_REPORT_NAME, _json_bytes(dict(report)))
+        ):
+            raise WorkflowError("生成校验 SHA-256 记录缺失或无效")
+        _reject_reparse_components(source)
+        try:
+            source.resolve(strict=True).relative_to(self.paths.pending.resolve(strict=True))
+        except (OSError, ValueError):
+            raise WorkflowError("待审核原视频路径超出固定目录") from None
+        self._assert_regular_file(source)
+        source_digest = _sha256_file_stable(source)
+        if source_digest != expected_sha:
+            raise WorkflowError("待审核视频 SHA-256 与生成校验记录不匹配")
+        self._assert_owned_download_file(source, run_dir, transaction)
+        payload = source.read_bytes()
+        if not payload or hashlib.sha256(payload).hexdigest() != source_digest:
+            raise WorkflowError("待审核视频读取期间发生变化，已停止归档")
+
+        reference_folder = self._reference_folder_name(metadata, sku)
+        archive_dir = self.paths.pending / "00-gpt审核未通过" / reference_folder
+        self._ensure_output_directory(archive_dir)
+        reason_bytes = (reason.strip() + "\n").encode("utf-8")
+        archived_video: Path | None = None
+        archived_reason: Path | None = None
+        for index in range(1, 10001):
+            stem = source.stem if index == 1 else f"{source.stem} ({index})"
+            video_target = archive_dir / f"{stem}{source.suffix}"
+            reason_target = archive_dir / f"{stem}_失败原因.txt"
+            if video_target.exists() or reason_target.exists():
+                continue
+            try:
+                self._write_exclusive_group(
+                    ((video_target, payload), (reason_target, reason_bytes))
+                )
+            except WorkflowError:
+                if video_target.exists() or reason_target.exists():
+                    continue
+                raise
+            archived_video, archived_reason = video_target, reason_target
+            break
+        if archived_video is None or archived_reason is None:
+            raise WorkflowError("归档文件名冲突过多，已保留所有既有文件")
+        try:
+            logger(
+                sku=sku,
+                reference_folder=reference_folder,
+                source_path=str(source.resolve(strict=True)),
+                archive_path=str(archived_video.resolve(strict=True)),
+                rejection_reason=reason.strip(),
+                version=version,
+            )
+        except Exception:
+            raise WorkflowError("视频已复制归档，但 06_处理日志写入失败；请核对归档文件") from None
+        return {
+            "sku": sku,
+            "version": version,
+            "status": "审核不通过已归档",
+            "reference_folder": reference_folder,
+            "source_file": str(source),
+            "archive_file": str(archived_video),
+            "reason_file": str(archived_reason),
+            "reason": reason.strip(),
+        }
+
+    def _reference_folder_name(
+        self, metadata: Mapping[str, object], sku: str
+    ) -> str:
+        value = metadata.get("reference_folder_name")
+        manifest_value = metadata.get("reference_group_manifest")
+        if manifest_value is not None:
+            if not isinstance(manifest_value, str):
+                raise WorkflowError("参考组归档名称记录无效")
+            manifest_path = Path(manifest_value)
+            history_sku = self.paths.history / sku
+            _reject_reparse_components(manifest_path)
+            try:
+                manifest_path.resolve(strict=True).relative_to(history_sku.resolve(strict=True))
+                self._assert_regular_file(manifest_path)
+                document = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeError, json.JSONDecodeError, WorkflowError):
+                raise WorkflowError("无法安全读取参考文件夹归档名称") from None
+            if (
+                not isinstance(document, Mapping)
+                or document.get("sku") != sku
+                or document.get("group_id") != metadata.get("reference_group_id")
+                or not isinstance(document.get("source_folder"), str)
+            ):
+                raise WorkflowError("参考组与归档文件夹名称绑定不匹配")
+            source_folder = document["source_folder"]
+            manifest_name = Path(source_folder).name
+            if PureWindowsPath(source_folder).name != manifest_name:
+                raise WorkflowError("参考文件夹路径格式冲突，无法安全归档")
+            if value is not None and value != manifest_name:
+                raise WorkflowError("参考组任务记录与源文件夹名称不一致")
+            value = manifest_name
+        if value is None:
+            value = sku
+        try:
+            _validate_sku_segment(value)
+        except (TypeError, ValueError):
+            raise WorkflowError("参考文件夹名称不适合安全归档") from None
+        return value
+
     def save_prompt(
         self,
         run_dir: str | Path,
@@ -452,9 +694,10 @@ class Workflow:
                 ]
                 source_dimensions = self._source_dimensions(metadata)
                 reference_duration = self._reference_duration(metadata)
-                prompt_markdown = render_prompt_markdown(
+                prompt_markdown = self._render_prompt_document(
+                    metadata,
                     shots,
-                    duration=sum(shot.duration for shot in shots),
+                    duration=_shot_total_duration(shots),
                     sku=run.sku,
                     analysis=parsed_analysis,
                     source_dimensions=source_dimensions,
@@ -464,6 +707,9 @@ class Workflow:
                         if isinstance(metadata.get("modification_feedback"), str)
                         else None
                     ),
+                    audio_policy=str(metadata.get("audio_policy", "generate_music")),
+                    scene_image_manifest=self._load_scene_image_manifest(run_path, metadata),
+                    reference_mapping=self._reference_mapping(metadata),
                 )
             except (PromptError, TypeError, ValueError, OverflowError) as exc:
                 raise WorkflowError(_safe_text(str(exc)) or "分镜或结构化分析无效") from None
@@ -540,8 +786,10 @@ class Workflow:
             _json_bytes(next_metadata)
             self._assert_exclusive_compatible(run_path / _ANALYSIS_NAME, analysis_payload)
             self._assert_exclusive_compatible(run_path / _PROMPT_NAME, prompt_payload)
+            self._assert_exclusive_compatible(run_path / _FINAL_PROMPT_NAME, prompt_payload)
             self._write_exclusive(run_path / _ANALYSIS_NAME, analysis_payload)
             self._write_exclusive(run_path / _PROMPT_NAME, prompt_payload)
+            self._write_exclusive(run_path / _FINAL_PROMPT_NAME, prompt_payload)
             self._write_metadata(run_path, next_metadata)
             self._promote_semantic_cache(parsed_analysis, metadata, run.sku)
             if self.processing_log is not None:
@@ -679,6 +927,8 @@ class Workflow:
             "source_feedback_sha256",
             "role_events",
             "sol_review",
+            "reference_duration_override",
+            "audio_policy",
         }
         if not expected_keys.issubset(metadata) or not (set(metadata) - expected_keys) <= optional_keys:
             return False
@@ -700,6 +950,8 @@ class Workflow:
             return False
         if not _same_file_bytes(run_dir / _PROMPT_NAME, prompt_markdown):
             return False
+        if not _same_file_bytes(run_dir / _FINAL_PROMPT_NAME, prompt_markdown):
+            return False
         return run.prompt_sha256 in {None, digest}
 
     def generate(
@@ -707,12 +959,14 @@ class Workflow:
         sku: str,
         prompt_sha: str,
         paid_confirmation: bool,
+        *,
+        version: str | None = None,
     ) -> RunRecord:
         if paid_confirmation is not True:
             raise ApprovalError("缺少用户当前明确的开始生成确认")
-        run_dir = self._find_unique_waiting_run(sku)
+        run_dir = self._find_waiting_run(sku, version=version)
         with _locked(run_dir / ".workflow.lock"):
-            current = self._find_unique_waiting_run(sku)
+            current = self._find_waiting_run(sku, version=version)
             if current != run_dir:
                 raise ApprovalError("该款号的待确认任务已发生变化，请重新显示并确认")
             run = self._load_run(run_dir)
@@ -729,8 +983,12 @@ class Workflow:
                 raise ApprovalError("提示词版本不一致，请重新显示并确认")
             self._verify_saved_prompt(run, metadata)
             self._require_persisted_sol_review(run, metadata)
+            try:
+                validate_api_duration_contract(self._saved_shots(metadata))
+            except PromptError as exc:
+                raise WorkflowError(_safe_text(str(exc)) or "当前 API 无法精确表达分镜时长") from None
             prepared = self._prepare_current_assets(run, metadata)
-            self._verify_reference_video_sources(metadata)
+            self._verify_reference_video_sources(metadata, run_dir)
             self._read_credentials_if_configured()
 
             run = self._update_run(run_dir, status=TaskStatus.APPROVED)
@@ -814,7 +1072,7 @@ class Workflow:
             raise WorkflowError("职责日志必须包含原因和结果")
         if role == "review" and result not in {"approved", "changes_required"}:
             raise WorkflowError("Sol 审核结果必须是 approved 或 changes_required")
-        run_dir = self._find_unique_waiting_run(sku)
+        run_dir = self._find_waiting_run(sku, version=version)
         with _locked(run_dir / ".workflow.lock"):
             run = self._load_run(run_dir)
             metadata = self._read_metadata(run_dir)
@@ -832,9 +1090,10 @@ class Workflow:
                 isinstance(event, Mapping)
                 and event.get("model") == "Sol"
                 and event.get("role") == "review"
+                and event.get("prompt_sha256") == prompt_digest
                 for event in events
             ):
-                raise WorkflowError("当前款号版本的 Sol 最终审核只允许一次")
+                raise WorkflowError("当前提示词版本的 Sol 最终审核只允许一次")
             event = {
                 "model": model,
                 "role": role,
@@ -865,6 +1124,320 @@ class Workflow:
                         evidence=evidence.strip(), sku=sku, version=version,
                     )
             return event
+
+    def refresh_prompt_version(self, *, sku: str, version: str) -> dict[str, object]:
+        """Re-render one saved prompt through the current prompt contract.
+
+        This is the sanctioned regeneration path for an existing run: the
+        authored action text is preserved verbatim, the fixed protection tail is
+        rebuilt, the audio policy is re-derived from measured reference audio,
+        and the Sol review is invalidated because the prompt digest changes.
+        """
+        try:
+            _validate_sku_segment(sku)
+        except (TypeError, ValueError):
+            raise WorkflowError("款号必须是有效的 Windows 单级目录名") from None
+        if not isinstance(version, str) or not re.fullmatch(r"v\d{3,}", version):
+            raise WorkflowError("版本号必须是 v001 或更高版本")
+        run_dir = self._assert_safe_run_dir(self._version_run_dir(sku, version), sku)
+        with _locked(run_dir / ".workflow.lock"):
+            run = self._load_run(run_dir)
+            metadata = self._read_metadata(run_dir)
+            if run.sku != sku or run_dir.name != version:
+                raise WorkflowError("款号或版本与当前任务不匹配")
+            if (
+                run.status is not TaskStatus.WAITING_APPROVAL
+                or metadata.get("stage") != "waiting_approval"
+            ):
+                raise WorkflowError("只有等待确认的版本可以按当前约束重渲染提示词")
+            shots = self._saved_shots(metadata)
+            try:
+                refreshed = [
+                    ShotPlan(
+                        index=shot.index,
+                        duration=shot.duration,
+                        prompt=refresh_fixed_tail(shot.prompt),
+                    )
+                    for shot in shots
+                ]
+            except PromptError as exc:
+                raise WorkflowError(_safe_text(str(exc)) or "分镜提示词无法按当前约束重建") from None
+            audio_policy = self._reference_audio_policy(metadata)
+            next_metadata = dict(metadata)
+            next_metadata["shots"] = [
+                {"index": shot.index, "duration": shot.duration, "prompt": shot.prompt}
+                for shot in refreshed
+            ]
+            next_metadata["audio_policy"] = audio_policy
+            previous_digest = run.prompt_sha256
+            prompt_markdown = self._render_saved_prompt(run, next_metadata)
+            digest = prompt_sha256(prompt_markdown)
+            if (
+                hmac.compare_digest(digest, str(previous_digest or ""))
+                and metadata.get("prompt_sha256") == digest
+            ):
+                return {
+                    "ok": True,
+                    "sku": sku,
+                    "version": version,
+                    "changed": False,
+                    "audio_policy": audio_policy,
+                    "prompt_sha256": digest,
+                }
+            next_metadata["prompt_sha256"] = digest
+            next_metadata["sol_review"] = {
+                "status": "pending_review",
+                "sku": sku,
+                "version": version,
+                "prompt_sha256": digest,
+                "recorded_at": self._now_iso(),
+            }
+            _json_bytes(next_metadata)
+            payload = prompt_markdown.encode("utf-8")
+            self._atomic_replace(run_dir / _PROMPT_NAME, payload)
+            self._atomic_replace(run_dir / _FINAL_PROMPT_NAME, payload)
+            self._write_metadata(run_dir, next_metadata)
+            self._update_run(run_dir, prompt_sha256=digest)
+            return {
+                "ok": True,
+                "sku": sku,
+                "version": version,
+                "changed": True,
+                "audio_policy": audio_policy,
+                "previous_prompt_sha256": previous_digest,
+                "prompt_sha256": digest,
+                "sol_review": "pending_review",
+            }
+
+    def record_ai_review(
+        self, *, sku: str, version: str, review: Mapping[str, object]
+    ) -> dict[str, object]:
+        """Persist the mandatory post-generation visual review for one candidate.
+
+        The pipeline owns the binding: the candidate SHA-256 and the prompt
+        SHA-256 are computed here and cannot be supplied by the reviewer.
+        """
+        try:
+            _validate_sku_segment(sku)
+        except (TypeError, ValueError):
+            raise WorkflowError("款号必须是有效的 Windows 单级目录名") from None
+        if not isinstance(version, str) or not re.fullmatch(r"v\d{3,}", version):
+            raise WorkflowError("版本号必须是 v001 或更高版本")
+        if not isinstance(review, Mapping):
+            raise WorkflowError("复审记录必须是结构化对象")
+        decision = review.get("decision")
+        if decision not in {"pass", "fail"}:
+            raise WorkflowError("复审判定必须是 pass 或 fail")
+        reviewer = self._review_text(review.get("reviewer"), "复审人", limit=60)
+        summary = self._review_text(review.get("summary"), "复审结论摘要", limit=600)
+        root_cause = self._review_text(review.get("root_cause", ""), "根本原因", limit=600, optional=True)
+        scores = self._review_scores(review.get("scores"))
+        findings = self._review_findings(review.get("findings"))
+        run_dir = self._assert_safe_run_dir(self._version_run_dir(sku, version), sku)
+        with _locked(run_dir / ".workflow.lock"):
+            run = self._load_run(run_dir)
+            if run.sku != sku or run_dir.name != version:
+                raise WorkflowError("款号或版本与当前任务不匹配")
+            source = self._video_output_path(sku, version, run_dir)
+            if not source.is_file() or source.stat().st_size == 0:
+                raise WorkflowError("找不到非空待审核视频，无法记录复审")
+            digest = _sha256_file_stable(source)
+            archived = self._archive_existing_review(run_dir)
+            record = {
+                "schema_version": _REVIEW_SCHEMA_VERSION,
+                "review_kind": "post_generation_visual",
+                "sku": sku,
+                "version": version,
+                "decision": decision,
+                "scores": scores,
+                "findings": findings,
+                "summary": summary,
+                "root_cause": root_cause,
+                "reviewer": reviewer,
+                "file_sha256": digest,
+                "prompt_sha256": run.prompt_sha256,
+                "reviewed_at": self._now_iso(),
+                "stage_written": False,
+            }
+            _assert_no_sensitive_content(record)
+            self._atomic_replace(run_dir / _AI_REVIEW_NAME, _json_bytes(record))
+            record["previous_record"] = archived
+            return dict(record)
+
+    def check_audio_gate(
+        self, *, sku: str, version: str, path: str | Path | None = None, ffmpeg: str | None = None
+    ) -> dict[str, object]:
+        """Measure the candidate audio and persist the hard silence gate."""
+        try:
+            _validate_sku_segment(sku)
+        except (TypeError, ValueError):
+            raise WorkflowError("款号必须是有效的 Windows 单级目录名") from None
+        if not isinstance(version, str) or not re.fullmatch(r"v\d{3,}", version):
+            raise WorkflowError("版本号必须是 v001 或更高版本")
+        run_dir = self._assert_safe_run_dir(self._version_run_dir(sku, version), sku)
+        with _locked(run_dir / ".workflow.lock"):
+            run = self._load_run(run_dir)
+            if run.sku != sku or run_dir.name != version:
+                raise WorkflowError("款号或版本与当前任务不匹配")
+            source = Path(path) if path is not None else self._video_output_path(sku, version, run_dir)
+            if not source.is_file() or source.stat().st_size == 0:
+                raise WorkflowError("找不到非空待审核视频，无法执行音频闸门")
+            digest = _sha256_file_stable(source)
+            report = validate_audio(source, ffmpeg=ffmpeg)
+            record = {
+                "schema_version": _REVIEW_SCHEMA_VERSION,
+                "gate": "audio_silence",
+                "sku": sku,
+                "version": version,
+                "video_file": source.name,
+                "file_sha256": digest,
+                "checked_at": self._now_iso(),
+                "decision": "pass" if report.get("audio_ok") is True else "fail",
+                "errors": list(report.get("audio_errors") or []),
+            }
+            record.update({key: report[key] for key in report if key.startswith("audio_")})
+            _assert_no_sensitive_content(record)
+            self._atomic_replace(run_dir / _AUDIO_GATE_NAME, _json_bytes(record))
+            if record["decision"] != "pass":
+                detail = "；".join(str(item) for item in record["errors"]) or "音频闸门未通过"
+                raise WorkflowError(f"音频闸门未通过：{detail}")
+            return record
+
+    @staticmethod
+    def _review_text(
+        value: object, label: str, *, limit: int, optional: bool = False
+    ) -> str:
+        if value is None and optional:
+            return ""
+        if not isinstance(value, str) or len(value) > limit or _find_sensitive(value):
+            raise WorkflowError(f"{label}必须是 {limit} 字以内且不含敏感信息的文本")
+        text = value.strip()
+        if not text and not optional:
+            raise WorkflowError(f"{label}不能为空")
+        return text
+
+    @staticmethod
+    def _review_scores(value: object) -> dict[str, str]:
+        if value is None:
+            return {}
+        if not isinstance(value, Mapping):
+            raise WorkflowError("复审评分必须是结构化对象")
+        scores: dict[str, str] = {}
+        for key, item in value.items():
+            if key not in {"A", "B", "C", "D", "E"} or item not in {"pass", "warn", "fail"}:
+                raise WorkflowError("复审评分只允许 A–E 维度与 pass/warn/fail 取值")
+            scores[key] = item
+        return scores
+
+    @staticmethod
+    def _review_findings(value: object) -> list[dict[str, object]]:
+        if value is None:
+            return []
+        if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+            raise WorkflowError("复审发现必须是列表")
+        if len(value) > 60:
+            raise WorkflowError("复审发现不得超过 60 条")
+        findings: list[dict[str, object]] = []
+        for row in value:
+            if not isinstance(row, Mapping):
+                raise WorkflowError("复审发现行必须是结构化对象")
+            severity = row.get("severity")
+            if severity not in {"blocker", "minor"}:
+                raise WorkflowError("复审发现严重级别只允许 blocker 或 minor")
+            code = row.get("code")
+            note = row.get("note")
+            if (
+                not isinstance(code, str)
+                or not code.strip()
+                or len(code) > 40
+                or not isinstance(note, str)
+                or not note.strip()
+                or len(note) > 240
+                or _find_sensitive(code)
+                or _find_sensitive(note)
+            ):
+                raise WorkflowError("复审发现必须包含不超过 40 字的编号和不超过 240 字的说明")
+            findings.append(
+                {
+                    "code": code.strip(),
+                    "severity": severity,
+                    "note": note.strip(),
+                    "timecode": str(row.get("timecode") or "")[:16] or None,
+                }
+            )
+        return findings
+
+    def _archive_existing_review(self, run_dir: Path) -> str | None:
+        path = run_dir / _AI_REVIEW_NAME
+        if not path.is_file():
+            return None
+        try:
+            previous = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            raise WorkflowError("现有复审记录损坏，拒绝覆盖") from None
+        stamp = str(previous.get("reviewed_at") or self._now_iso()) if isinstance(previous, Mapping) else self._now_iso()
+        safe = re.sub(r"[^0-9A-Za-z]", "", stamp)[:20] or "previous"
+        archive_dir = run_dir / "ai_review_history"
+        archive_dir.mkdir(exist_ok=True)
+        target = archive_dir / f"{safe}.json"
+        counter = 1
+        while target.exists():
+            target = archive_dir / f"{safe}-{counter}.json"
+            counter += 1
+        self._write_exclusive(target, path.read_bytes())
+        return target.name
+
+    def _read_gate_record(self, path: Path, label: str) -> dict[str, object]:
+        _reject_reparse_components(path)
+        self._assert_regular_file(path)
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            raise WorkflowError(f"{label}记录损坏或无法读取") from None
+        if not isinstance(value, dict):
+            raise WorkflowError(f"{label}记录结构无效")
+        return value
+
+    def _require_release_gates(
+        self,
+        run_dir: Path,
+        run: RunRecord,
+        source: Path,
+        expected_sha: str,
+        report: Mapping[str, object] | None = None,
+    ) -> None:
+        """Refuse archival unless the measured-audio and visual-review gates pass."""
+        audio_path = run_dir / _AUDIO_GATE_NAME
+        audio: dict[str, object] | None = None
+        if audio_path.is_file():
+            audio = self._read_gate_record(audio_path, "音频实测闸门")
+            if audio.get("file_sha256") != expected_sha:
+                raise WorkflowError("音频实测记录与待审核视频 SHA 不匹配；请重新运行音频闸门")
+            if (
+                audio.get("decision") != "pass"
+                or audio.get("audio_status") != "present"
+                or audio.get("audio_silent") is not False
+            ):
+                raise WorkflowError("音频实测闸门未通过：成片无音轨或为数字静音，不得归档")
+        elif not (
+            isinstance(report, Mapping)
+            and report.get("sha256") == expected_sha
+            and report.get("audio_ok") is True
+            and report.get("audio_silent") is False
+        ):
+            raise WorkflowError(
+                "缺少音频实测闸门记录：成片必须完成音轨实测（或校验报告带音频实测结论）后才能归档"
+            )
+        review_path = run_dir / _AI_REVIEW_NAME
+        if not review_path.is_file():
+            raise WorkflowError("缺少成片复审记录；每次生成都必须先完成人工/智能复审")
+        review = self._read_gate_record(review_path, "成片复审")
+        if review.get("file_sha256") != expected_sha:
+            raise WorkflowError("复审记录与待审核视频 SHA 不匹配；请对当前成片重新复审")
+        if review.get("prompt_sha256") != run.prompt_sha256:
+            raise WorkflowError("复审记录与当前提示词 SHA 不匹配；请重新复审")
+        if review.get("decision") != "pass":
+            raise WorkflowError("复审判定不是通过，不得归档")
 
     def verify_no_watermark(self, run_dir: str | Path, *, evidence: str) -> dict[str, object]:
         """Persist explicit human frame-by-frame watermark review for a downloaded candidate."""
@@ -1018,6 +1591,71 @@ class Workflow:
                 video_external_id=safe_external,
             )
 
+    def create_mcp_retry_coordinator(
+        self,
+        *,
+        sku: str,
+        version: str,
+        cache: InMemoryAssetCache,
+        required_assets: Sequence[str],
+    ) -> McpRetryCoordinator:
+        """Bind an in-memory MCP retry to one existing local run.
+
+        This method reads only the selected version sidecar.  It never reads a
+        different SKU and never persists connector addresses; the caller must
+        supply any MCP upload result to the returned coordinator in memory.
+        """
+        try:
+            _validate_sku_segment(sku)
+        except (TypeError, ValueError):
+            raise WorkflowError("款号必须是有效的 Windows 单级目录名") from None
+        if not isinstance(version, str) or not re.fullmatch(r"v\d{3,}", version):
+            raise WorkflowError("版本号必须是 v001 或更高版本")
+        if int(version[1:]) < 1 or version != f"v{int(version[1:]):03d}":
+            raise WorkflowError("版本号必须是 v001 或更高版本")
+        run_dir = self._assert_safe_run_dir(self._version_run_dir(sku, version), sku)
+        with _locked(run_dir / ".workflow.lock"):
+            run = self._load_run(run_dir)
+            metadata = self._read_metadata(run_dir)
+            if run.sku != sku or run.run_dir.name != version:
+                raise WorkflowError("当前版本与款号不匹配，拒绝建立 MCP 重试")
+            if run.status is not TaskStatus.WAITING_APPROVAL:
+                raise WorkflowError("只有当前待确认版本可以建立 MCP 重试")
+            if not isinstance(run.prompt_sha256, str) or metadata.get("prompt_sha256") != run.prompt_sha256:
+                raise WorkflowError("当前版本提示词缓存缺失或不一致，拒绝重试")
+            self._verify_saved_prompt(run, metadata)
+            analysis_path = run_dir / _ANALYSIS_NAME
+            prompt_path = run_dir / _PROMPT_NAME
+            final_prompt_path = run_dir / _FINAL_PROMPT_NAME
+            input_path = run_dir / _INPUT_NAME
+            for path, label in (
+                (analysis_path, "动作分析缓存"),
+                (prompt_path, "提示词缓存"),
+                (final_prompt_path, "最终提交提示词缓存"),
+                (input_path, "当前素材输入清单"),
+            ):
+                if not path.is_file():
+                    raise WorkflowError(f"{label}缺失，不能复用缓存重试")
+            reference_group = metadata.get("reference_group_id", "default")
+            if not isinstance(reference_group, str) or not _SAFE_IDENTIFIER.fullmatch(reference_group):
+                raise WorkflowError("当前参考组标识无效，拒绝重试")
+            try:
+                scope = RetryScope(
+                    sku=sku,
+                    version=version,
+                    reference_group=reference_group,
+                    analysis_sha256=_sha256_file_stable(analysis_path),
+                    prompt_sha256=run.prompt_sha256,
+                    asset_fingerprint=_sha256_file_stable(input_path),
+                )
+            except (OSError, ValueError):
+                raise WorkflowError("当前版本缓存指纹无效，拒绝重试") from None
+        return McpRetryCoordinator(
+            cache=cache,
+            scope=scope,
+            required_assets=tuple(required_assets),
+        )
+
     def complete_external_task(
         self, *, sku: str, version: str, task_id: str, video_path: Path
     ) -> RunRecord:
@@ -1066,6 +1704,10 @@ class Workflow:
                 or metadata.get("prompt_sha256") != expected_sha
                 or not _same_file_bytes(
                     run_dir / _PROMPT_NAME,
+                    self._render_saved_prompt(run, metadata).encode("utf-8"),
+                )
+                or not _same_file_bytes(
+                    run_dir / _FINAL_PROMPT_NAME,
                     self._render_saved_prompt(run, metadata).encode("utf-8"),
                 )
                 or not hmac.compare_digest(
@@ -1172,6 +1814,7 @@ class Workflow:
                 }
             )
             self._write_metadata(run_dir, metadata)
+            self._require_trusted_portrait_report(metadata, transaction)
             if final.parent != run_dir:
                 self._ensure_output_directory(final.parent)
             self._publish_video_candidate(candidate, final)
@@ -1237,7 +1880,11 @@ class Workflow:
                 or review.get("video_external_id") != run.video_external_id
             ):
                 raise WorkflowError("缺少绑定候选 SHA 的人工无水印复核；候选保留")
-            validation = self._validate_video(candidate, watermark_verified=True)
+            validation = self._validate_video(
+                candidate,
+                watermark_verified=True,
+                require_audio=True,
+            )
             report = {
                 "validated": True, "watermark_verification": "verified_no_watermark",
                 "candidate": candidate.name, "size_bytes": candidate.stat().st_size,
@@ -1249,6 +1896,7 @@ class Workflow:
             transaction.update({"status": "validated", "validation": validation})
             metadata.update({"stage": "validated", "download_transaction": transaction, "video_report": report})
             self._write_metadata(run_dir, metadata)
+            self._require_trusted_portrait_report(metadata, transaction)
             if final.parent != run_dir:
                 self._ensure_output_directory(final.parent)
             self._publish_video_candidate(candidate, final)
@@ -1341,6 +1989,12 @@ class Workflow:
             return self._poll_download_and_validate(run, remote)
 
         external_id = self._new_external_id("video", run.sku)
+        audio_policy = str(metadata.get("audio_policy", "generate_music"))
+        if audio_policy == "preserve_original":
+            raise WorkflowError(
+                "当前本地 API 图生视频入口不能可靠保留参考原音；"
+                "请使用可灵 MCP 的 enable_audio=false、keepOriginalSound=true 提交"
+            )
         try:
             payload = build_video_payload(
                 prepared,
@@ -1354,6 +2008,7 @@ class Workflow:
                 ),
                 full_prompt_markdown=self._render_saved_prompt(run, metadata),
                 confirmed_prompt_sha256=run.prompt_sha256,
+                audio_policy=audio_policy,
             )
         except (PromptError, OSError, ValueError, TypeError) as exc:
             raise WorkflowError(_safe_text(str(exc)) or "无法构造可灵视频请求") from None
@@ -1666,7 +2321,9 @@ class Workflow:
                     and manual_watermark_review.get("video_external_id") == transaction.get("video_external_id")
                 )
                 validation = self._validate_video(
-                    candidate, watermark_verified=manual_watermark_verified
+                    candidate,
+                    watermark_verified=manual_watermark_verified,
+                    require_audio=True,
                 )
             except WorkflowError:
                 metadata.update(
@@ -1719,6 +2376,7 @@ class Workflow:
             state = "validated"
 
         if state == "validated":
+            self._require_trusted_portrait_report(metadata, transaction)
             if candidate.exists():
                 self._assert_owned_download_file(candidate, run_dir, transaction)
                 if final.exists():
@@ -1751,9 +2409,38 @@ class Workflow:
         report = metadata.get("video_report")
         if not isinstance(report, Mapping) or report.get("validated") is not True:
             raise WorkflowError("正式视频缺少已验证报告；未标记完成")
+        self._require_trusted_portrait_report(metadata, transaction)
         if self._uses_flat_version_paths(run_dir) and metadata.get("source_layout") == "gemini":
             self._record_local_audit(run, final, metadata)
         return self._update_run(run_dir, status=TaskStatus.COMPLETED)
+
+    @staticmethod
+    def _require_trusted_portrait_report(
+        metadata: Mapping[str, object], transaction: Mapping[str, object]
+    ) -> None:
+        report = metadata.get("video_report")
+        validation = report.get("validation") if isinstance(report, Mapping) else None
+        transaction_validation = transaction.get("validation")
+        if (
+            not isinstance(report, Mapping)
+            or report.get("validated") is not True
+            or report.get("sha256") != transaction.get("sha256")
+            or not isinstance(validation, Mapping)
+            or not isinstance(transaction_validation, Mapping)
+            or dict(validation) != dict(transaction_validation)
+        ):
+            raise WorkflowError("正式视频缺少可信真实校验报告；候选保留，未发布")
+        width, height = validation.get("width"), validation.get("height")
+        if (
+            isinstance(width, bool)
+            or isinstance(height, bool)
+            or not isinstance(width, (int, float))
+            or not isinstance(height, (int, float))
+            or width <= 0
+            or height <= 0
+            or width >= height
+        ):
+            raise WorkflowError("真实校验报告缺少有效 width < height；候选保留，未发布")
 
     def _record_local_audit(
         self, run: RunRecord, video_path: Path, metadata: dict[str, object]
@@ -2013,7 +2700,13 @@ class Workflow:
             os.link(candidate, final)
             candidate.unlink()
 
-    def _validate_video(self, path: Path, *, watermark_verified: bool = False) -> object:
+    def _validate_video(
+        self,
+        path: Path,
+        *,
+        watermark_verified: bool = False,
+        require_audio: bool = False,
+    ) -> object:
         if self.validator is None:
             raise WorkflowError("等待真实视频校验器；未通过真实视频校验，候选文件已保留")
         try:
@@ -2026,11 +2719,16 @@ class Workflow:
                 parameter.kind is inspect.Parameter.VAR_KEYWORD
                 for parameter in signature.parameters.values()
             )
-            value = (
-                validate(path, expected_aspect_ratio=expected_ratio)
-                if supports_ratio and expected_ratio is not None
-                else validate(path)
+            supports_audio = "require_audio" in signature.parameters or any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                for parameter in signature.parameters.values()
             )
+            kwargs: dict[str, object] = {}
+            if supports_ratio and expected_ratio is not None:
+                kwargs["expected_aspect_ratio"] = expected_ratio
+            if require_audio and supports_audio:
+                kwargs["require_audio"] = True
+            value = validate(path, **kwargs)
         except WorkflowError:
             raise
         except Exception:
@@ -2062,8 +2760,11 @@ class Workflow:
             if any(not isinstance(error, str) for error in errors):
                 raise WorkflowError("等待真实视频校验：错误列表结构无效，候选文件已保留")
             _assert_no_sensitive_content(report)
-            if expected_ratio is not None and not self._report_matches_aspect_ratio(report, expected_ratio):
-                raise WorkflowError("未通过真实视频校验：输出比例与主参考图不一致或缺少比例证据；候选文件已保留")
+            if not self._report_is_portrait(report):
+                raise WorkflowError("未通过真实视频校验：必须提供真实宽高且满足 width < height；候选文件已隔离保留")
+            if require_audio:
+                if supports_audio and "audio_ok" in report and report.get("audio_ok") is not True:
+                    raise WorkflowError("未通过真实视频校验：成片必须有与视频时长一致的音轨；候选文件已保留")
             safe_report = _json_safe_value(report)
             if not isinstance(safe_report, dict):
                 raise WorkflowError("等待真实视频校验：校验报告结构无效，候选文件已保留")
@@ -2343,7 +3044,9 @@ class Workflow:
             raise WorkflowError("参考组清单在素材校验期间发生变化，请重新离线分析并确认")
         return materials
 
-    def _verify_reference_video_sources(self, metadata: Mapping[str, object]) -> None:
+    def _verify_reference_video_sources(
+        self, metadata: Mapping[str, object], run_dir: Path | None = None
+    ) -> None:
         if metadata.get("source_layout") == "gemini":
             try:
                 materials = self._scan_current_project_materials(
@@ -2356,6 +3059,10 @@ class Workflow:
                 or materials.review_standard != metadata.get("review_standard")
             ):
                 raise WorkflowError("需求或审核标准在提示词确认后发生变化，请重新离线分析")
+            if run_dir is not None:
+                self._verify_scene_image_manifest(
+                    metadata, materials, run_dir=run_dir
+                )
             self._verify_modification_source(metadata, materials.folder)
             manifest = metadata.get("video_manifest")
             if not isinstance(manifest, Mapping):
@@ -2568,6 +3275,9 @@ class Workflow:
         actual_file = run.run_dir / _PROMPT_NAME
         if not _same_file_bytes(actual_file, prompt.encode("utf-8")):
             raise ApprovalError("本地提示词文件与保存版本不一致，请重新确认")
+        final_file = run.run_dir / _FINAL_PROMPT_NAME
+        if not _same_file_bytes(final_file, prompt.encode("utf-8")):
+            raise ApprovalError("本地最终提交提示词与审核版本不一致，请重新确认")
         if not isinstance(run.prompt_sha256, str) or not hmac.compare_digest(
             run.prompt_sha256, expected_sha
         ):
@@ -2582,9 +3292,10 @@ class Workflow:
             raise WorkflowError("待确认任务缺少结构化动作分析")
         shots = self._saved_shots(metadata)
         try:
-            return render_prompt_markdown(
+            return self._render_prompt_document(
+                metadata,
                 shots,
-                duration=sum(shot.duration for shot in shots),
+                duration=_shot_total_duration(shots),
                 sku=run.sku,
                 analysis=analysis,
                 source_dimensions=self._source_dimensions(metadata),
@@ -2594,6 +3305,9 @@ class Workflow:
                     if isinstance(metadata.get("modification_feedback"), str)
                     else None
                 ),
+                audio_policy=str(metadata.get("audio_policy", "generate_music")),
+                scene_image_manifest=self._load_scene_image_manifest(run.run_dir, metadata),
+                reference_mapping=self._reference_mapping(metadata),
             )
         except (PromptError, TypeError, ValueError) as exc:
             raise WorkflowError(_safe_text(str(exc)) or "待确认分镜结构无效") from None
@@ -2808,6 +3522,65 @@ class Workflow:
             return width, height
         return None
 
+    @staticmethod
+    def _reference_mapping(metadata: Mapping[str, object]) -> dict[str, list[str]]:
+        result: dict[str, list[str]] = {}
+
+        def _add(role_name: str, file_name: str) -> None:
+            """One file name per role, first occurrence wins.
+
+            The same material can arrive through material_roles,
+            prepared.references and video_manifest; the paid prompt must not
+            list one file twice under a single role.
+            """
+            bucket = result.setdefault(role_name, [])
+            if file_name not in bucket:
+                bucket.append(file_name)
+
+        roles = metadata.get("material_roles")
+        if isinstance(roles, Mapping):
+            for role, names in roles.items():
+                if not isinstance(role, str) or not isinstance(names, (list, tuple)):
+                    continue
+                for name in names:
+                    if isinstance(name, str) and name and Path(name).name == name:
+                        _add(role, name)
+
+        prepared = metadata.get("prepared")
+        if "主参考图" not in result and isinstance(prepared, Mapping):
+            frontal = prepared.get("frontal")
+            source = frontal.get("source") if isinstance(frontal, Mapping) else None
+            if isinstance(source, str) and source:
+                _add("主参考图", Path(source).name)
+            references = prepared.get("references")
+            if isinstance(references, list):
+                for image in references:
+                    if not isinstance(image, Mapping):
+                        continue
+                    role = image.get("role")
+                    source = image.get("source")
+                    if isinstance(role, str) and isinstance(source, str) and source:
+                        _add(role, Path(source).name)
+
+        manifest = metadata.get("video_manifest")
+        rows = manifest.get("videos") if isinstance(manifest, Mapping) else None
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                path = row.get("path")
+                role = row.get("role")
+                if not isinstance(path, str) or not path:
+                    continue
+                mapped_role = (
+                    "动作参考视频" if role == "action_reference"
+                    else "场景参考视频" if role == "scene_reference"
+                    else None
+                )
+                if mapped_role:
+                    _add(mapped_role, Path(path).name)
+        return result
+
     def _source_aspect_ratio(self, run_dir: Path) -> float | None:
         try:
             metadata = self._read_metadata(run_dir)
@@ -2815,6 +3588,61 @@ class Workflow:
             return None
         dimensions = self._source_dimensions(metadata)
         return dimensions[0] / dimensions[1] if dimensions else None
+
+    @staticmethod
+    def _reference_audio_policy(metadata: Mapping[str, object]) -> str:
+        """Choose original-track retention or music generation from action evidence."""
+        manifest = metadata.get("video_manifest")
+        videos = manifest.get("videos") if isinstance(manifest, Mapping) else None
+        if not isinstance(videos, list):
+            raise WorkflowError("参考视频音频证据缺失，无法确定音频策略")
+        action_rows = [
+            row for row in videos
+            if isinstance(row, Mapping) and row.get("role", "action_reference") == "action_reference"
+        ]
+        if not action_rows:
+            # Preparation-only projects without a reference video remain
+            # compatible; they will be stopped later by the normal action
+            # reference/shot validation gate before paid submission.
+            return "generate_music"
+        statuses = {row.get("audio_status") for row in action_rows}
+        statuses.discard(None)
+        if not statuses:
+            # Compatibility for injected analyzers and older cached manifests:
+            # missing audio evidence is treated as silent and requests music.
+            return "generate_music"
+        if "unknown" in statuses:
+            raise WorkflowError("动作参考视频音轨无法确定，禁止提交生成")
+        if statuses - {"present", "absent"}:
+            raise WorkflowError("动作参考视频音轨状态无效，禁止提交生成")
+        if len(statuses) > 1:
+            raise WorkflowError("多个动作参考视频音轨状态冲突，需先明确单一参考")
+        if statuses == {"absent"}:
+            return "generate_music"
+        # A ``soun`` track can still be digitally silent: the silent
+        # YF95402010 reference carried a complete mp4a track that decodes to
+        # -91 dB.  A silent reference is never rejected here; it switches the
+        # saved prompt to the music-only policy instead.
+        for row in action_rows:
+            if Workflow._row_audio_is_silent(row):
+                return "generate_music"
+        return "preserve_original"
+
+    @staticmethod
+    def _row_audio_is_silent(row: Mapping[str, object]) -> bool:
+        """Return True only with positive evidence that the track is silent."""
+        flag = row.get("audio_silent")
+        if isinstance(flag, bool):
+            return flag
+        path_value = row.get("absolute_path") or row.get("path")
+        if isinstance(path_value, str) and path_value:
+            try:
+                measurement = measure_audio(path_value)
+            except (OSError, ValueError, TypeError):
+                return False
+            if measurement.silent is not None:
+                return measurement.silent
+        return False
 
     @staticmethod
     def _reference_duration(metadata: Mapping[str, object]) -> float | None:
@@ -2835,12 +3663,37 @@ class Workflow:
         if not durations:
             return None
         if any(
-            not math.isclose(duration, durations[0], rel_tol=0, abs_tol=1e-9)
+            Decimal(str(duration)) != Decimal(str(durations[0]))
             for duration in durations[1:]
         ):
             raise WorkflowError(
                 "多个动作参考视频时长冲突，当前版本进入待处理；请先明确选择单一动作参考"
             )
+        override = metadata.get("reference_duration_override")
+        if override is None:
+            return durations[0]
+        if not isinstance(override, Mapping):
+            raise WorkflowError("时长例外记录结构无效")
+        if override.get("user_authorized") is not True:
+            raise WorkflowError("时长例外必须有当前用户授权")
+        source_seconds = override.get("source_seconds")
+        target_seconds = override.get("target_seconds")
+        if (
+            not isinstance(source_seconds, (int, float))
+            or isinstance(source_seconds, bool)
+            or not math.isfinite(float(source_seconds))
+            or not isinstance(target_seconds, (int, float))
+            or isinstance(target_seconds, bool)
+            or not math.isfinite(float(target_seconds))
+            or target_seconds <= 0
+        ):
+            raise WorkflowError("时长例外记录与动作参考证据不匹配")
+        evidence_duration = Decimal(str(durations[0]))
+        if (
+            Decimal(str(source_seconds)) != evidence_duration
+            or Decimal(str(target_seconds)) != evidence_duration
+        ):
+            raise WorkflowError("时长例外不得改变动作参考的真实时长")
         return durations[0]
 
     @staticmethod
@@ -2859,6 +3712,20 @@ class Workflow:
         if isinstance(raw, str) and re.fullmatch(r"\s*\d+(?:\.\d+)?\s*:\s*\d+(?:\.\d+)?\s*", raw):
             numerator, denominator = (float(part.strip()) for part in raw.split(":"))
             return denominator > 0 and abs(numerator / denominator - expected) / expected <= 0.01
+        return False
+
+    @staticmethod
+    def _report_is_portrait(report: Mapping[str, object]) -> bool:
+        width, height = report.get("width"), report.get("height")
+        if (
+            isinstance(width, (int, float))
+            and not isinstance(width, bool)
+            and isinstance(height, (int, float))
+            and not isinstance(height, bool)
+            and width > 0
+            and height > 0
+        ):
+            return width < height
         return False
 
     def _relative_project_path(self, path: Path) -> str:
@@ -2885,7 +3752,14 @@ class Workflow:
                 (
                     entry
                     for entry in directory.iterdir()
-                    if entry.is_file() and entry.suffix.lower() in {".mp4", ".mov"}
+                    if entry.is_file()
+                    and (
+                        entry.suffix.lower() in {".mp4", ".mov"}
+                        # Conventional suffixes keep the historical offline
+                        # fixture path; arbitrary extensions are classified
+                        # by their decodable content.
+                        or detect_media_kind(entry) == "video"
+                    )
                 ),
                 key=lambda path: (path.name.casefold(), path.name),
             )
@@ -2968,6 +3842,40 @@ class Workflow:
         if len(waiting) != 1 or waiting[0] != latest:
             raise ApprovalError("该款号必须只有一份最新的等待确认任务")
         return latest
+
+    def _find_waiting_run(self, sku: str, *, version: str | None = None) -> Path:
+        """Resolve one waiting run, optionally by its explicit version.
+
+        Batch generation must target the prepared version belonging to each
+        numbered reference group.  The old unique-run rule remains the default
+        for legacy callers, while an explicit version avoids cross-group
+        ambiguity without weakening the waiting-state gate.
+        """
+
+        if version is None:
+            return self._find_unique_waiting_run(sku)
+        if not isinstance(version, str) or not version or Path(version).name != version:
+            raise ApprovalError("指定任务版本无效")
+        if re.fullmatch(r"v\d{3,}", version):
+            number = int(version[1:])
+            if version != f"v{number:03d}":
+                raise ApprovalError("指定任务版本无效")
+            run_dir = self._version_run_dir(sku, version)
+        elif _RUN_NAME.fullmatch(version):
+            # Legacy timestamp runs use their directory name as the version
+            # argument in existing role-step callers.  Keep that explicit
+            # targeting path while still resolving it beneath this SKU only.
+            run_dir = self.paths.results_for(sku) / sku / version
+        else:
+            raise ApprovalError("指定任务版本无效")
+        try:
+            run_dir = self._assert_safe_run_dir(run_dir, sku)
+            run = self._load_run(run_dir)
+        except WorkflowError:
+            raise ApprovalError("指定参考组没有可用的待确认任务") from None
+        if run.status is not TaskStatus.WAITING_APPROVAL:
+            raise ApprovalError("指定参考组任务不是等待确认状态")
+        return run_dir
 
     def _find_latest_run(self, sku: str) -> Path | None:
         try:
@@ -3091,6 +3999,93 @@ class Workflow:
         if not isinstance(value, dict):
             raise WorkflowError("工作流本地状态结构无效")
         return value
+
+    def _load_scene_image_manifest(
+        self, run_dir: Path, metadata: Mapping[str, object]
+    ) -> dict[str, object] | None:
+        manifest_path_value = metadata.get("scene_image_manifest_path")
+        if manifest_path_value is None:
+            if any(
+                key in metadata
+                for key in (
+                    "scene_image_manifest_version",
+                    "scene_image_manifest_sha256",
+                    "scene_image_reference_group_id",
+                )
+            ):
+                raise WorkflowError("场景参考图分析绑定记录不完整")
+            return None
+        if manifest_path_value != "scene_image_manifest.json":
+            raise WorkflowError("场景参考图清单路径无效")
+        path = run_dir / manifest_path_value
+        try:
+            self._assert_regular_file(path)
+            raw = path.read_bytes()
+            value = json.loads(raw.decode("utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError, WorkflowError):
+            raise WorkflowError("当前任务场景参考图清单损坏或缺失") from None
+        if not isinstance(value, dict):
+            raise WorkflowError("当前任务场景参考图清单结构无效")
+        expected_digest = metadata.get("scene_image_manifest_sha256")
+        expected_group = metadata.get("scene_image_reference_group_id")
+        if (
+            not isinstance(expected_digest, str)
+            or scene_image_manifest_sha256(value) != expected_digest
+            or value.get("manifest_sha256") != expected_digest
+            or value.get("reference_group_id") != expected_group
+            or metadata.get("scene_image_manifest_version") != value.get("analyzer_version")
+        ):
+            raise WorkflowError("场景参考图清单摘要或参考组绑定不匹配")
+        return value
+
+    def _verify_scene_image_manifest(
+        self,
+        metadata: Mapping[str, object],
+        materials: object,
+        *,
+        run_dir: Path | None,
+    ) -> None:
+        scene_images = tuple(
+            image for image in getattr(materials, "images", ())
+            if getattr(image, "role", None) == "场景参考"
+        )
+        manifest_path_value = metadata.get("scene_image_manifest_path")
+        if not scene_images and manifest_path_value is None:
+            return
+        if manifest_path_value is None:
+            raise WorkflowError("当前参考组场景图已变化，请重新离线分析并审核提示词")
+        if run_dir is None:
+            raise WorkflowError("当前任务目录缺失，无法核对场景参考图证据")
+        manifest = self._load_scene_image_manifest(run_dir, metadata)
+        rows = manifest.get("images") if isinstance(manifest, Mapping) else None
+        if not isinstance(rows, list):
+            raise WorkflowError("当前任务缺少场景参考图 SHA 证据，请重新离线分析")
+        expected_group = metadata.get("reference_group_id", "flat-layout")
+        if metadata.get("scene_image_reference_group_id") != expected_group:
+            raise WorkflowError("场景参考图证据与当前参考组不匹配")
+        by_name = {image.path.name: image for image in scene_images}
+        if set(by_name) != {
+            str(row.get("filename")) for row in rows if isinstance(row, Mapping)
+        }:
+            raise WorkflowError("当前参考组场景参考图名单已变化，请重新离线分析并审核提示词")
+        for row in rows:
+            if not isinstance(row, Mapping):
+                raise WorkflowError("场景参考图证据行结构无效")
+            image = by_name.get(str(row.get("filename")))
+            if image is None:
+                raise WorkflowError("当前参考组场景参考图缺失，请重新离线分析")
+            try:
+                image.path.resolve(strict=True).relative_to(materials.folder.resolve(strict=True))
+                digest = _sha256_file_stable(image.path)
+                metadata_now = image.path.stat()
+            except (OSError, ValueError, WorkflowError):
+                raise WorkflowError("当前参考组场景参考图路径或内容已变化，请重新离线分析") from None
+            if (
+                digest != row.get("sha256")
+                or metadata_now.st_size != row.get("file_size_bytes")
+                or str(image.path.resolve(strict=True)) != row.get("absolute_path")
+            ):
+                raise WorkflowError("场景参考图在提示词审核后发生变化，请重新分析并审核新提示词")
 
     def _write_metadata(
         self,

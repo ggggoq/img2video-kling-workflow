@@ -21,6 +21,40 @@ from kling_workflow.workflow import Workflow, WorkflowError
 SKU = "YF96400660"
 
 
+def _write_release_gates(workflow, run_dir: Path, digest: str, prompt_sha) -> None:
+    """Stamp the two release gates the way the pipeline would for a checked file."""
+    audio_gate = {
+        "schema_version": 1,
+        "gate": "audio_silence",
+        "sku": SKU,
+        "version": "v001",
+        "video_file": "v001.mp4",
+        "file_sha256": digest,
+        "checked_at": "2026-10-29T00:00:00+00:00",
+        "decision": "pass",
+        "audio_status": "present",
+        "audio_silent": False,
+    }
+    review = {
+        "schema_version": 1,
+        "review_kind": "post_generation_visual",
+        "sku": SKU,
+        "version": "v001",
+        "decision": "pass",
+        "file_sha256": digest,
+        "prompt_sha256": prompt_sha,
+        "reviewed_at": "2026-10-29T00:00:00+00:00",
+    }
+    for name, payload in (
+        ("audio_gate.json", audio_gate),
+        ("ai_review.json", review),
+    ):
+        workflow._write_exclusive(
+            Path(run_dir) / name,
+            (json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8"),
+        )
+
+
 def _make_gemini_style_project(root: Path, *, with_video: bool = True) -> Path:
     sku_dir = root / "01_素材库" / SKU
     sku_dir.mkdir(parents=True)
@@ -95,6 +129,65 @@ def test_workflow_reads_gemini_style_sku_folder_and_allocates_v_versions(tmp_pat
         ["服装细节参考", "服装细节参考", "场景参考"]
     )
     assert {path.name for path in first.iterdir()} >= {"动作分镜分析-输入.json", "workflow.json"}
+
+
+def test_scene_image_manifest_is_saved_bound_and_used_in_prompt_hash(tmp_path):
+    _make_gemini_style_project(tmp_path)
+    workflow = Workflow(ProjectPaths(tmp_path), video_analyzer=_offline_analyzer)
+    run_dir = workflow.prepare(SKU)
+    manifest_path = run_dir / "scene_image_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    metadata = workflow._read_metadata(run_dir)
+    assert manifest["reference_group_id"] == "flat-layout"
+    assert manifest["images"][0]["filename"] == "场景.jpg"
+    assert manifest["images"][0]["ratio"] == {"numerator": 56, "denominator": 75}
+    assert metadata["scene_image_manifest_version"] == manifest["analyzer_version"]
+    assert metadata["scene_image_manifest_sha256"] == manifest["manifest_sha256"]
+
+    run = workflow.save_prompt(
+        run_dir,
+        _reviewed_analysis(run_dir),
+        [ShotPlan(1, 10, f"<<<element_1>>> 模特展示服装。{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}")],
+    )
+    prompt = (run_dir / "可灵提示词.md").read_text(encoding="utf-8")
+    assert "场景.jpg：1792×2400，精确比例 56:75，portrait" in prompt
+    assert "场景参考图共 1 张，精确比例均为 56:75" in prompt
+    assert run.prompt_sha256 == hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+
+def test_scene_image_change_blocks_generation_prompt_reuse(tmp_path):
+    sku_dir = _make_gemini_style_project(tmp_path)
+    workflow = Workflow(ProjectPaths(tmp_path), video_analyzer=_offline_analyzer)
+    run_dir = workflow.prepare(SKU)
+    workflow.save_prompt(
+        run_dir,
+        _reviewed_analysis(run_dir),
+        [ShotPlan(1, 10, f"<<<element_1>>> 模特展示服装。{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}")],
+    )
+    Image.new("RGB", (1792, 2400), (10, 30, 50)).save(sku_dir / "场景.jpg")
+
+    with pytest.raises(WorkflowError, match="场景参考图.*发生变化|名单已变化"):
+        workflow._verify_reference_video_sources(
+            workflow._read_metadata(run_dir), run_dir
+        )
+
+
+def test_landscape_scene_image_stops_prepare_before_video_analysis_or_run_creation(tmp_path):
+    sku_dir = _make_gemini_style_project(tmp_path)
+    Image.new("RGB", (2400, 1792), (10, 30, 50)).save(sku_dir / "场景.jpg")
+    calls = []
+
+    def forbidden_analyzer(*_args, **_kwargs):
+        calls.append("called")
+        raise AssertionError("scene conflict must stop before action-video analysis")
+
+    workflow = Workflow(ProjectPaths(tmp_path), video_analyzer=forbidden_analyzer)
+    with pytest.raises(WorkflowError, match="场景参考图为横版"):
+        workflow.prepare(SKU)
+
+    assert calls == []
+    assert not (tmp_path / "04_历史版本" / SKU / ".workflow").exists()
+    assert not (tmp_path / "04_历史版本" / ".scene-image-cache").exists()
 
 
 def test_primary_only_project_materials_are_blocked_during_offline_analysis(tmp_path):
@@ -200,6 +293,7 @@ def test_explicit_approval_copies_pending_video_once_and_records_hash(tmp_path):
     )
 
     assert not approved.exists()
+    _write_release_gates(workflow, run.run_dir, digest, store.load(run.run_dir).prompt_sha256)
     result = workflow.approve(SKU, "v001")
 
     assert approved.read_bytes() == source.read_bytes()
@@ -247,7 +341,7 @@ def test_prompt_reports_primary_reference_ratio_instead_of_fixed_portrait():
     )
 
     assert "画幅：1792×2400" in markdown
-    assert "9:16" not in markdown
+    assert "固定 9:16" in markdown
 
 
 def test_prompt_refuses_to_compress_reference_actions_into_a_shorter_request():
@@ -358,6 +452,9 @@ def test_modification_feedback_is_sent_in_video_api_prompt(tmp_path):
         first_frame,
     )
     shot = ShotPlan(1, 10, f"<<<element_1>>> 模特展示服装。{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}")
+    reviewed_prompt = render_prompt_markdown(
+        [shot], modification_feedback="袖口长度缩短一点，其余细节保持不变。"
+    )
 
     payload = build_video_payload(
         prepared,
@@ -365,10 +462,12 @@ def test_modification_feedback_is_sent_in_video_api_prompt(tmp_path):
         element_id=7,
         external_task_id="run-1",
         modification_feedback="袖口长度缩短一点，其余细节保持不变。",
+        full_prompt_markdown=reviewed_prompt,
+        confirmed_prompt_sha256=hashlib.sha256(reviewed_prompt.encode("utf-8")).hexdigest(),
     )
 
+    assert payload["prompt"] == reviewed_prompt
     assert "袖口长度缩短一点，其余细节保持不变。" in payload["prompt"]
-    assert "仅修改反馈明确内容" in payload["prompt"]
 
 
 def test_modified_source_change_blocks_submission_before_remote_calls(tmp_path):
@@ -438,13 +537,23 @@ def test_video_payload_accepts_native_main_image_dimensions(tmp_path):
         f"<<<element_1>>> 模特保持连续镜头完成完整动作。{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}",
     )
 
-    payload = build_video_payload(prepared, [shot], element_id=7, external_task_id="run-1")
+    reviewed_prompt = render_prompt_markdown([shot], source_dimensions=(1792, 2400))
+    payload = build_video_payload(
+        prepared,
+        [shot],
+        element_id=7,
+        external_task_id="run-1",
+        full_prompt_markdown=reviewed_prompt,
+        confirmed_prompt_sha256=hashlib.sha256(reviewed_prompt.encode("utf-8")).hexdigest(),
+    )
 
     assert payload["multi_shot"] is False
     assert "multi_prompt" not in payload
     assert "shot_type" not in payload
-    assert payload["prompt"] == shot.prompt
-    assert "aspect_ratio" not in payload
+    assert payload["prompt"] == reviewed_prompt
+    assert "固定 9:16" in payload["prompt"]
+    assert "高度必须大于宽度" in payload["prompt"]
+    assert payload["aspect_ratio"] == "9:16"
 
 
 def test_prepare_uses_only_the_selected_imported_reference_group(tmp_path):
@@ -499,7 +608,7 @@ def test_prepare_uses_only_the_selected_imported_reference_group(tmp_path):
     ]
 
 
-def test_output_video_validation_compares_with_primary_image_ratio(tmp_path):
+def test_output_video_validation_requires_portrait_but_not_a_fixed_ratio(tmp_path):
     candidate = tmp_path / "candidate.mp4"
     candidate.write_bytes(b"offline fake mp4")
 
@@ -540,4 +649,5 @@ def test_output_video_validation_compares_with_primary_image_ratio(tmp_path):
     )
 
     assert result.ok is True
-    assert result.width / result.height == pytest.approx(1792 / 2400, abs=0.01)
+    assert result.width < result.height
+    assert result.width / result.height == pytest.approx(90 / 120, abs=0.01)

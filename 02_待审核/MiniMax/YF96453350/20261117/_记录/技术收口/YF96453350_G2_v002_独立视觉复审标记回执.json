@@ -1,0 +1,13 @@
+{
+  "sku": "YF96453350",
+  "group": 2,
+  "version": "v002",
+  "state": "visual_gate_failed_pending_review",
+  "visual_reason": "约 7.25 秒后红包被举到胸前/脸前，直到结尾未放回。",
+  "direct_relative": "02_待审核\\MiniMax\\YF96453350\\20261117\\00_直接看成片\\YF96453350_G2_v002_未通过-待复审_同组原音.mp4",
+  "direct_sha256": "f9f58344ad5f222f9a94e4c19fa789bcf7bc43bf325caf91f0d9124f0d40a112",
+  "replaces_pending_path": "02_待审核\\MiniMax\\YF96453350\\20261117\\00_直接看成片\\YF96453350_G2_v002_待审核_同组原音.mp4",
+  "verified_audio": "same_group_original",
+  "technical": "240 frames / 10 seconds / 768x1344",
+  "time_recorded_utc": "2026-11-17T02:10:05.1898914Z"
+}

@@ -16,6 +16,18 @@ from kling_workflow.client import ConnectionResult, KlingError
 _ORIGINAL_PROJECT_ROOT = _cli_module._project_root
 
 
+def _legacy_process_project(tmp_path):
+    # Subprocess exception tests must not inherit the real project's provider
+    # selection or consult real credentials when their fake factory is bypassed.
+    root = tmp_path / "legacy-project"
+    (root / "src" / "kling_workflow").mkdir(parents=True)
+    (root / "04系统配置").mkdir()
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "kling-image-to-video-workflow"\n', encoding="utf-8"
+    )
+    return root
+
+
 class FakeRecord:
     def __init__(self, run_dir: Path, status: str = "等待用户确认") -> None:
         self.sku = "KF1"
@@ -85,17 +97,53 @@ class FakeWorkflow:
         self.calls.append(("save_prompt", (run_dir, analysis, shots), {}))
         return self.record
 
-    def generate(self, sku, prompt_sha, paid_confirmation):
-        self.calls.append(("generate", (sku, prompt_sha, paid_confirmation), {}))
+    def preflight_generate(self, *_args, **_kwargs):
+        return {"ok": True}
+
+    def generate(
+        self,
+        sku,
+        prompt_sha,
+        paid_confirmation,
+        *,
+        version=None,
+        submit_only=False,
+        batch_group_id=None,
+        predecessor_group_ids=(),
+    ):
+        kwargs = {"version": version} if version is not None else {}
+        if submit_only:
+            kwargs["submit_only"] = True
+        if batch_group_id is not None:
+            kwargs["batch_group_id"] = batch_group_id
+        if predecessor_group_ids:
+            kwargs["predecessor_group_ids"] = predecessor_group_ids
+        self.calls.append(("generate", (sku, prompt_sha, paid_confirmation), kwargs))
         return self.record
 
     def resume(self, sku):
         self.calls.append(("resume", (sku,), {}))
         return self.record
 
+    def resolve_creation_unknown(
+        self, sku, version, *, confirmed_no_task_no_charge=False
+    ):
+        self.calls.append(
+            (
+                "resolve_creation_unknown",
+                (sku, version),
+                {"confirmed_no_task_no_charge": confirmed_no_task_no_charge},
+            )
+        )
+        return self.record
+
     def approve(self, sku, version):
         self.calls.append(("approve", (sku, version), {}))
         return {"ok": True, "sku": sku, "version": version, "approval_decision": "审核通过"}
+
+    def reject(self, sku, version, reason):
+        self.calls.append(("reject", (sku, version, reason), {}))
+        return {"ok": True, "sku": sku, "version": version, "status": "审核不通过已归档"}
 
     def register_external_task(self, **kwargs):
         self.calls.append(("register_external_task", (), kwargs))
@@ -113,6 +161,11 @@ class FakeWorkflow:
 @pytest.fixture
 def cli_env(tmp_path, monkeypatch):
     import kling_workflow.cli as cli
+    from kling_workflow.provider_config import ProviderConfig
+
+    # These tests exercise the legacy CLI contract explicitly, not whatever
+    # provider the user's working project currently selects.
+    monkeypatch.setattr(cli, "load_provider_config", lambda root: ProviderConfig(provider="kling"))
 
     root = tmp_path / "project with spaces"
     run_dir = root / "03生成结果" / "KF1" / "20261023-093000"
@@ -191,6 +244,340 @@ def test_classify_sku_command_returns_only_current_folder_roles_and_scene_media_
     ]
     assert classifications["unrelated"] == ["说明.txt"]
     assert classifications["fabric_reference"] == []
+
+
+def test_select_reference_groups_command_returns_all_numbered_children(cli_env, capsys):
+    cli, root, *_rest = cli_env
+    parent = root / "01_素材库" / "KF1"
+    (parent / "KF1 10").mkdir(parents=True)
+    (parent / "KF1 2").mkdir()
+    (root / "01_素材库" / "KF2" / "KF2 1").mkdir(parents=True)
+
+    result = cli.main(["select-reference-groups", "--sku", "KF1"])
+    captured = capsys.readouterr()
+
+    assert result == 0
+    payload = json.loads(captured.out)
+    assert payload["mode"] == "all"
+    assert [item["number"] for item in payload["groups"]] == [2, 10]
+    assert captured.err == ""
+
+
+def test_select_reference_groups_command_missing_explicit_child_stops(cli_env, capsys):
+    cli, root, *_rest = cli_env
+    (root / "01_素材库" / "KF1" / "KF1 2").mkdir(parents=True)
+
+    result = cli.main(["select-reference-groups", "--sku", "KF1", "--number", "9"])
+    captured = capsys.readouterr()
+
+    assert result == 0
+    payload = json.loads(captured.out)
+    assert payload["mode"] == "one"
+    assert payload["groups"] == []
+    assert payload["missing"] == "KF1 9"
+    assert captured.err == ""
+
+
+def test_group_order_uses_folder_number_even_when_import_ids_were_created_out_of_order(
+    tmp_path,
+):
+    from kling_workflow.reference_groups import resolve_reference_group_order
+
+    materials = tmp_path / "01_素材库" / "KF1"
+    history = tmp_path / "04_历史版本" / "KF1"
+    second = materials / "KF1 2"
+    ninth = materials / "KF1 9"
+    second.mkdir(parents=True)
+    ninth.mkdir()
+    history.mkdir(parents=True)
+    for group_id, source in (("group-0001", ninth), ("group-0002", second)):
+        (history / f"{group_id}.json").write_text(
+            json.dumps(
+                {
+                    "sku": "KF1",
+                    "group_id": group_id,
+                    "source_folder": str(source.resolve()),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    result = resolve_reference_group_order(
+        tmp_path / "01_素材库", tmp_path / "04_历史版本", "KF1"
+    )
+
+    assert result["conflicts"] == []
+    assert [(item["number"], item["group_id"]) for item in result["group_order"]] == [
+        (2, "group-0002"),
+        (9, "group-0001"),
+    ]
+
+
+def test_batch_generate_submits_each_prepared_numbered_group_once(cli_env, capsys):
+    cli, root, _run_dir, _store, _client, workflow, built = cli_env
+    materials = root / "01_素材库" / "KF1"
+    history = root / "04_历史版本" / "KF1"
+    for number, group_id, version, sha in (
+        (2, "group-0001", "v001", "1" * 64),
+        (9, "group-0002", "v002", "2" * 64),
+    ):
+        source = materials / f"KF1 {number}"
+        source.mkdir(parents=True)
+        history.mkdir(parents=True, exist_ok=True)
+        manifest = history / f"{group_id}.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "sku": "KF1",
+                    "group_id": group_id,
+                    "source_folder": str(source.resolve()),
+                    "video_versions": [{"version": version, "group_id": group_id}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        sidecar = history / ".workflow" / version
+        sidecar.mkdir(parents=True)
+        (history / f"{version}.json").write_text(
+            json.dumps(
+                {
+                    "sku": "KF1",
+                    "run_dir": str(sidecar.resolve()),
+                    "status": "等待用户确认",
+                    "prompt_sha256": sha,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (sidecar / "workflow.json").write_text(
+            json.dumps(
+                {
+                    "sku": "KF1",
+                    "reference_group_id": group_id,
+                    "prompt_sha256": sha,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    result = cli.main(["batch-generate", "--sku", "KF1", "--confirm-paid-request"])
+    captured = capsys.readouterr()
+
+    assert result == 0
+    payload = json.loads(captured.out)
+    assert payload["mode"] == "batch"
+    assert [item["number"] for item in payload["submitted"]] == [2, 9]
+    assert [call[2]["version"] for call in workflow.calls if call[0] == "generate"] == ["v001", "v002"]
+    assert built["clients"] == 1
+
+
+def test_batch_generate_missing_explicit_group_stops_before_credentials(cli_env, capsys):
+    cli, root, _run_dir, _store, _client, workflow, built = cli_env
+    (root / "01_素材库" / "KF1" / "KF1 2").mkdir(parents=True)
+
+    result = cli.main(
+        ["batch-generate", "--sku", "KF1", "--number", "9", "--confirm-paid-request"]
+    )
+    captured = capsys.readouterr()
+
+    assert result == 0
+    payload = json.loads(captured.out)
+    assert payload["missing"] == "KF1 9"
+    assert payload["submitted"] == []
+    assert built["clients"] == 0
+    assert not [call for call in workflow.calls if call[0] == "generate"]
+
+
+def test_batch_generate_stops_after_unknown_and_reports_prior_task_ids(
+    cli_env, capsys, monkeypatch
+):
+    from kling_workflow.models import TaskStatus
+    from kling_workflow.provider_config import ProviderConfig
+    from kling_workflow.workflow import WorkflowError
+
+    cli, root, run_dir, _store, _client, workflow, _built = cli_env
+    monkeypatch.setattr(cli, "load_provider_config", lambda _root: ProviderConfig())
+    monkeypatch.setattr(cli, "require_generation_contract", lambda: None)
+    candidates = [
+        {
+            "number": number,
+            "name": f"KF1 {number}",
+            "group_id": f"group-{number:04d}",
+            "version": f"v00{number}",
+            "prompt_sha": str(number) * 64,
+            "run_dir": str(run_dir.parent / f"v00{number}"),
+        }
+        for number in (1, 2, 3)
+    ]
+    monkeypatch.setattr(
+        cli,
+        "_preflight_generation",
+        lambda *_args: {"ready": True, "legacy": False, "candidates": candidates},
+    )
+    calls = []
+
+    def generate(
+        sku,
+        prompt_sha,
+        paid_confirmation,
+        *,
+        version=None,
+        submit_only=False,
+        batch_group_id=None,
+        predecessor_group_ids=(),
+    ):
+        calls.append((version, submit_only))
+        if submit_only is not True:
+            raise AssertionError("batch must use submit-only mode")
+        assert batch_group_id == f"group-{int(version[-1]):04d}"
+        assert predecessor_group_ids == tuple(
+            f"group-{number:04d}" for number in range(1, int(version[-1]))
+        )
+        if version == "v002":
+            raise WorkflowError("synthetic creation unknown")
+        record = FakeRecord(Path(candidates[int(version[-1]) - 1]["run_dir"]), TaskStatus.VIDEO_PROCESSING)
+        record.video_task_id = f"task-{version}"
+        return record
+
+    monkeypatch.setattr(workflow, "generate", generate)
+
+    result = cli.main(["batch-generate", "--sku", "KF1", "--confirm-paid-request"])
+    captured = capsys.readouterr()
+
+    assert result == 2
+    payload = json.loads(captured.out)
+    assert [(item["version"], item["task_id"]) for item in payload["submitted"]] == [
+        ("v001", "task-v001")
+    ]
+    assert payload["stopped_at"] == {
+        "number": 2,
+        "name": "KF1 2",
+        "group_id": "group-0002",
+        "version": "v002",
+    }
+    assert calls == [("v001", True), ("v002", True)]
+    assert "后续参考组未提交" in captured.err
+
+
+def test_batch_generate_never_advances_without_persisted_task_id(
+    cli_env, capsys, monkeypatch
+):
+    from kling_workflow.models import TaskStatus
+    from kling_workflow.provider_config import ProviderConfig
+
+    cli, _root, run_dir, _store, _client, workflow, _built = cli_env
+    monkeypatch.setattr(cli, "load_provider_config", lambda _root: ProviderConfig())
+    monkeypatch.setattr(cli, "require_generation_contract", lambda: None)
+    candidates = [
+        {
+            "number": number,
+            "name": f"KF1 {number}",
+            "group_id": f"group-{number:04d}",
+            "version": f"v00{number}",
+            "prompt_sha": str(number) * 64,
+            "run_dir": str(run_dir.parent / f"v00{number}"),
+        }
+        for number in (1, 2)
+    ]
+    monkeypatch.setattr(
+        cli,
+        "_preflight_generation",
+        lambda *_args: {"ready": True, "legacy": False, "candidates": candidates},
+    )
+    calls = []
+
+    def generate(
+        _sku,
+        _prompt_sha,
+        paid_confirmation,
+        *,
+        version=None,
+        submit_only=False,
+        batch_group_id=None,
+        predecessor_group_ids=(),
+    ):
+        assert paid_confirmation is True
+        assert batch_group_id == f"group-{int(version[-1]):04d}"
+        assert predecessor_group_ids == tuple(
+            f"group-{number:04d}" for number in range(1, int(version[-1]))
+        )
+        calls.append(version)
+        record = FakeRecord(Path(candidates[int(version[-1]) - 1]["run_dir"]), TaskStatus.VIDEO_PROCESSING)
+        record.video_task_id = None
+        return record
+
+    monkeypatch.setattr(workflow, "generate", generate)
+
+    result = cli.main(["batch-generate", "--sku", "KF1", "--confirm-paid-request"])
+    captured = capsys.readouterr()
+
+    assert result == 2
+    assert json.loads(captured.out)["submitted"] == []
+    assert calls == ["v001"]
+    assert "后续参考组未提交" in captured.err
+
+
+def test_aimax_batch_deep_preflights_every_group_before_first_generate(
+    cli_env, capsys, monkeypatch
+):
+    from kling_workflow.provider_config import ProviderConfig
+    from kling_workflow.workflow import WorkflowError
+
+    cli, _root, run_dir, _store, _client, workflow, _built = cli_env
+    monkeypatch.setattr(cli, "load_provider_config", lambda _root: ProviderConfig())
+    monkeypatch.setattr(cli, "require_generation_contract", lambda: None)
+    candidates = [
+        {
+            "number": number,
+            "name": f"KF1 {number}",
+            "group_id": f"group-000{number}",
+            "version": f"v00{number}",
+            "prompt_sha": str(number) * 64,
+            "run_dir": str(run_dir.parent / f"v00{number}"),
+        }
+        for number in (1, 2)
+    ]
+    monkeypatch.setattr(
+        cli,
+        "_preflight_generation",
+        lambda *_args: {
+            "ready": True,
+            "legacy": False,
+            "candidates": candidates,
+            "group_order": [
+                {"number": item["number"], "group_id": item["group_id"]}
+                for item in candidates
+            ],
+        },
+    )
+    checked = []
+
+    def preflight_generate(
+        _sku, _prompt_sha, *, version=None, predecessor_group_ids=(), **_kwargs
+    ):
+        checked.append((version, predecessor_group_ids))
+        if version == "v002":
+            raise WorkflowError("synthetic deep preflight failure")
+
+    monkeypatch.setattr(workflow, "preflight_generate", preflight_generate, raising=False)
+    monkeypatch.setattr(
+        workflow,
+        "generate",
+        lambda *_args, **_kwargs: pytest.fail("no group may generate before all preflights pass"),
+    )
+
+    result = cli.main(["batch-generate", "--sku", "KF1", "--confirm-paid-request"])
+    captured = capsys.readouterr()
+
+    assert result == 0
+    payload = json.loads(captured.out)
+    assert payload["ready"] is False
+    assert payload["submitted"] == []
+    assert payload["preflight_failed_at"]["version"] == "v002"
+    assert checked == [
+        ("v001", ()),
+        ("v002", ("group-0001",)),
+    ]
 
 
 def test_each_cli_invocation_writes_started_and_finished_processing_log(cli_env, capsys):
@@ -664,6 +1051,78 @@ def test_resume_dispatches_to_read_only_workflow_entry(cli_env, capsys):
     assert cli_env[5].calls == [("resume", ("KF1",), {})]
 
 
+def test_resolve_creation_unknown_dispatches_offline_with_exact_confirmation(
+    cli_env, capsys, monkeypatch
+):
+    from kling_workflow.provider_config import ProviderConfig
+
+    cli, _root, _run_dir, _store, _client, workflow, built = cli_env
+    monkeypatch.setattr(
+        cli,
+        "load_provider_config",
+        lambda _root: ProviderConfig(
+            provider="aimaxhug",
+            model="Seedance-2.0-pro",
+            resolution="720p",
+            aspect_ratio="9:16",
+        ),
+    )
+
+    result = cli.main(
+        [
+            "resolve-creation-unknown",
+            "--sku",
+            "KF1",
+            "--version",
+            "v006",
+            "--confirm-no-task-no-charge",
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert captured.err == ""
+    assert json.loads(captured.out)["ok"] is True
+    assert workflow.calls == [
+        (
+            "resolve_creation_unknown",
+            ("KF1", "v006"),
+            {"confirmed_no_task_no_charge": True},
+        )
+    ]
+    assert built["clients"] == 0
+    assert built["stores"] == 0
+    assert built["offline_workflows"] == 1
+
+
+def test_resolve_creation_unknown_cli_refuses_missing_confirmation(
+    cli_env, capsys, monkeypatch
+):
+    from kling_workflow.provider_config import ProviderConfig
+
+    cli, _root, _run_dir, _store, _client, workflow, _built = cli_env
+    monkeypatch.setattr(
+        cli,
+        "load_provider_config",
+        lambda _root: ProviderConfig(
+            provider="aimaxhug",
+            model="Seedance-2.0-pro",
+            resolution="720p",
+            aspect_ratio="9:16",
+        ),
+    )
+
+    result = cli.main(
+        ["resolve-creation-unknown", "--sku", "KF1", "--version", "v006"]
+    )
+    captured = capsys.readouterr()
+
+    assert result == 2
+    assert captured.out == ""
+    assert "命令参数无效" in captured.err
+    assert workflow.calls == []
+
+
 def test_approval_cli_requires_explicit_sku_and_version_and_calls_local_approval(cli_env, capsys):
     result = invoke(cli_env, ["approve", "--sku", "KF1", "--version", "v003"])
     captured = capsys.readouterr()
@@ -676,6 +1135,24 @@ def test_approval_cli_requires_explicit_sku_and_version_and_calls_local_approval
         "approval_decision": "审核通过",
     }
     assert cli_env[5].calls == [("approve", ("KF1", "v003"), {})]
+    assert cli_env[4].post_calls == 0
+
+
+def test_rejection_archive_cli_requires_reason_and_calls_local_workflow(cli_env, capsys):
+    result = invoke(
+        cli_env,
+        ["reject", "--sku", "KF1", "--version", "v003", "--reason", "动作与参考不符"],
+    )
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert json.loads(captured.out) == {
+        "ok": True,
+        "sku": "KF1",
+        "version": "v003",
+        "status": "审核不通过已归档",
+    }
+    assert cli_env[5].calls == [("reject", ("KF1", "v003", "动作与参考不符"), {})]
     assert cli_env[4].post_calls == 0
 
 
@@ -700,6 +1177,22 @@ def test_save_prompt_reads_only_bounded_json_files_inside_run(cli_env, capsys):
     assert workflow.calls[0][1][1] == {"动作顺序": "正面展示后转向侧面"}
     shot = workflow.calls[0][1][2][0]
     assert (shot.index, shot.duration, shot.prompt) == (1, 2, "模特正面展示")
+
+
+def test_save_prompt_json_accepts_finite_fractional_shot_duration(cli_env):
+    _cli, _root, run_dir, _store, _client, _workflow, _built = cli_env
+    analysis_path = run_dir / "analysis.json"
+    shots_path = run_dir / "shots.json"
+    analysis_path.write_text('{"动作":"原速站立"}', encoding="utf-8")
+    shots_path.write_text(
+        '[{"index":1,"duration":4.5,"prompt":"原速展示"}]', encoding="utf-8"
+    )
+
+    _analysis, shots = _cli_module._load_prompt_inputs(
+        _root, run_dir, analysis_path, shots_path
+    )
+
+    assert [(shot.index, shot.duration) for shot in shots] == [(1, 4.5)]
 
 
 def test_legacy_run_remains_saveable_after_init_creates_empty_materials_root(tmp_path):
@@ -875,6 +1368,8 @@ def test_production_workflow_injects_real_validator_without_duplicate_report(mon
         return expected
 
     monkeypatch.setattr(cli, "Workflow", BuiltWorkflow)
+    from kling_workflow import seedance_workflow
+    monkeypatch.setattr(seedance_workflow, "SeedanceWorkflow", BuiltWorkflow)
     monkeypatch.setattr(cli, "validate_video", fake_validate)
 
     workflow = cli._make_workflow(tmp_path, object(), object(), online=True)
@@ -1037,13 +1532,15 @@ def test_cli_errors_never_echo_sensitive_payloads_or_backend_text(cli_env, monke
         "resume-method-zero", "generate-method", "validator-exit", "client-close",
     ],
 )
-def test_dependency_system_exit_is_sanitized_in_a_process(command, failure_point, exit_code):
-    root = Path(__file__).resolve().parents[1]
+def test_dependency_system_exit_is_sanitized_in_a_process(command, failure_point, exit_code, tmp_path):
+    root = _legacy_process_project(tmp_path)
     probe = r'''
 import sys
 import kling_workflow.cli as cli
 
 command, point, exit_code = sys.argv[1:]
+from kling_workflow.provider_config import ProviderConfig
+cli.load_provider_config = lambda root: ProviderConfig(provider="kling")
 poison = "POISON_TEXT C:\\private\\x.mp4 AK_PRIVATE JWT_PRIVATE https://host.invalid/x?signature=SIGNED_PRIVATE"
 def crash():
     raise SystemExit(int(exit_code) if exit_code.isdigit() else poison)
@@ -1114,14 +1611,16 @@ raise SystemExit(cli.main(args))
     ],
 )
 def test_cli_finalizer_failures_are_sanitized_and_never_report_success(
-    finalizer_kind, cyclic, dispatch_fails, destroy_at
+    finalizer_kind, cyclic, dispatch_fails, destroy_at, tmp_path
 ):
-    root = Path(__file__).resolve().parents[1]
+    root = _legacy_process_project(tmp_path)
     probe = r'''
 import sys
 import kling_workflow.cli as cli
 
 kind, cyclic, dispatch_fails, destroy_at = sys.argv[1:]
+from kling_workflow.provider_config import ProviderConfig
+cli.load_provider_config = lambda root: ProviderConfig(provider="kling")
 cyclic = cyclic == "True"
 dispatch_fails = dispatch_fails == "True"
 poison = "POISON_TEXT C:\\private\\x.mp4 AK_PRIVATE JWT_PRIVATE https://host.invalid/x?signature=SIGNED_PRIVATE"
@@ -1196,12 +1695,14 @@ raise SystemExit(result if restored else 91)
         assert sensitive not in completed.stdout + completed.stderr
 
 
-def test_cli_unraisable_guard_forwards_other_thread_events_and_restores_hook():
-    root = Path(__file__).resolve().parents[1]
+def test_cli_unraisable_guard_forwards_other_thread_events_and_restores_hook(tmp_path):
+    root = _legacy_process_project(tmp_path)
     probe = r'''
 import sys
 import threading
 import kling_workflow.cli as cli
+from kling_workflow.provider_config import ProviderConfig
+cli.load_provider_config = lambda root: ProviderConfig(provider="kling")
 
 events = []
 def original_hook(_unraisable):
@@ -1268,14 +1769,16 @@ raise SystemExit(
     ],
 )
 def test_method_exception_cannot_outlive_guard_before_client_finalizer(
-    method_error, finalizer_error, exit_code, cyclic
+    method_error, finalizer_error, exit_code, cyclic, tmp_path
 ):
-    root = Path(__file__).resolve().parents[1]
+    root = _legacy_process_project(tmp_path)
     probe = r'''
 import sys
 import kling_workflow.cli as cli
 
 method_error, finalizer_error, exit_code, cyclic = sys.argv[1:]
+from kling_workflow.provider_config import ProviderConfig
+cli.load_provider_config = lambda root: ProviderConfig(provider="kling")
 cyclic = cyclic == "True"
 poison = "POISON_TEXT C:\\private\\x.mp4 AK_PRIVATE JWT_PRIVATE https://host.invalid/x?signature=SIGNED_PRIVATE"
 
@@ -1400,9 +1903,9 @@ def test_powershell_entrypoints_keep_fixed_commands_and_offline_installer_contra
         assert "JWT" not in text
         assert "Authorization" not in text
         assert "Base64" not in text
-    for command in ("初始化", "建议命名", "导入并分析", "分析款号", "检查凭据", "设置凭据", "检查连接", "开始生成", "审核通过", "继续查询", "登记外部任务", "导入外部结果"):
+    for command in ("初始化", "建议命名", "导入并分析", "分析款号", "检查凭据", "设置凭据", "检查连接", "确认未创建恢复", "开始生成", "审核通过", "审核不通过归档", "继续查询", "登记外部任务", "导入外部结果"):
         assert f"'{command}'" in runner
-    for cli_command in ("init", "suggest-names", "import-and-prepare", "prepare", "credential-status", "credential-set", "check-connection", "generate", "approve", "resume", "register-external-task", "complete-external-task"):
+    for cli_command in ("init", "suggest-names", "import-and-prepare", "prepare", "credential-status", "credential-set", "check-connection", "resolve-creation-unknown", "generate", "approve", "reject", "resume", "register-external-task", "complete-external-task"):
         assert f"'{cli_command}'" in runner
     assert "SourceFolder" in runner
     assert "RolesJson" in runner
@@ -1410,6 +1913,7 @@ def test_powershell_entrypoints_keep_fixed_commands_and_offline_installer_contra
     assert "save-prompt" not in runner
     assert "FromVersion" in runner
     assert "--from" in runner
+    assert "^v(?:00[1-9]|0[1-9]\\d|[1-9]\\d{2,})$" in runner
     assert "PYTHONPATH" not in runner
     assert "PYTHONPATH" not in credentials
     for text in (runner, credentials):
@@ -1539,6 +2043,8 @@ class FakeWorkflow:
     def save_prompt(self, *args):
         return Record()
 cli.Workflow = FakeWorkflow
+from kling_workflow import seedance_workflow
+seedance_workflow.SeedanceWorkflow = FakeWorkflow
 assert cli.main(["prepare", "--sku", "KF1"]) == 0
 assert seen[-1] == root
 assert cli.main(["save-prompt", "--run", str(root / "04_历史版本" / "KF1" / ".workflow" / "v001"), "--analysis", str(root / "04_历史版本" / "KF1" / ".workflow" / "v001" / "analysis.json"), "--shots", str(root / "04_历史版本" / "KF1" / ".workflow" / "v001" / "shots.json")]) == 0

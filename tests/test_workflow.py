@@ -18,6 +18,7 @@ from PIL import Image
 from kling_workflow.assets import PreparedAssets
 from kling_workflow.client import DownloadTargetExists, KlingClient, NetworkUnknownOutcome, RemoteElement, RemoteTask, RemoteVideo
 from kling_workflow.models import ProjectPaths, RunRecord, ShotPlan, TaskStatus
+from kling_workflow.processing_log import ProcessingLog
 from kling_workflow.prompting import GARMENT_PROTECTION_SUFFIX, OBJECT_CONTINUITY_SUFFIX
 from kling_workflow.task_store import TaskStore
 from kling_workflow.video_analysis import SEMANTIC_FIELDS, AnalysisManifest, VideoMetadata
@@ -79,6 +80,8 @@ class FakeValidator:
             "errors": [],
             "duration_seconds": 8.0,
             "aspect_ratio": f"{expected_aspect_ratio:.8f}:1",
+            "width": 900,
+            "height": 1600,
             "watermark_verification": "verified_no_watermark",
         }
 
@@ -247,6 +250,37 @@ PAID_REQUEST_CRASHES = [
 ]
 
 
+def _stamp_release_gates(workflow, run_dir, sku, version, digest, prompt_sha):
+    """Write the two release-gate records the pipeline requires before approval."""
+    audio_gate = {
+        "schema_version": 1,
+        "gate": "audio_silence",
+        "sku": sku,
+        "version": version,
+        "video_file": f"{version}.mp4",
+        "file_sha256": digest,
+        "checked_at": "2026-10-29T00:00:00+00:00",
+        "decision": "pass",
+        "audio_status": "present",
+        "audio_silent": False,
+    }
+    review = {
+        "schema_version": 1,
+        "review_kind": "post_generation_visual",
+        "sku": sku,
+        "version": version,
+        "decision": "pass",
+        "file_sha256": digest,
+        "prompt_sha256": prompt_sha,
+        "reviewed_at": "2026-10-29T00:00:00+00:00",
+    }
+    for name, payload in (("audio_gate.json", audio_gate), ("ai_review.json", review)):
+        workflow._write_exclusive(
+            Path(run_dir) / name,
+            (json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8"),
+        )
+
+
 def valid_shots(duration: int = 10):
     return [
         ShotPlan(
@@ -255,6 +289,22 @@ def valid_shots(duration: int = 10):
             f"<<<element_1>>> 模特正面展示。{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}",
         )
     ]
+
+
+def test_version_targeted_waiting_run_does_not_require_single_sku_waiting_run(tmp_path):
+    root = tmp_path / "project"
+    (root / "01_素材库" / "KF1").mkdir(parents=True)
+    paths = ProjectPaths(root)
+    store = TaskStore(paths)
+    workflow = Workflow(paths, store=store)
+    first = store.create_run("KF1")
+    second = store.create_run("KF1")
+    store.update(first.run_dir, status=TaskStatus.WAITING_APPROVAL, prompt_sha256="1" * 64)
+    store.update(second.run_dir, status=TaskStatus.WAITING_APPROVAL, prompt_sha256="2" * 64)
+
+    selected = workflow._find_waiting_run("KF1", version=second.run_dir.name)
+
+    assert selected == second.run_dir
 
 
 def reviewed_gemini_analysis(run_dir, extra=None):
@@ -405,6 +455,28 @@ def test_reference_duration_uses_only_selected_action_video_and_rejects_conflict
         Workflow._reference_duration(conflicting_actions)
 
 
+def test_reference_duration_override_cannot_round_action_evidence_to_integer():
+    metadata = {
+        "video_manifest": {
+            "videos": [{"role": "action_reference", "duration_seconds": 14.968333333333334}]
+        },
+        "reference_duration_override": {
+            "source_seconds": 14.968333333333334,
+            "target_seconds": 15,
+            "user_authorized": True,
+        },
+    }
+    with pytest.raises(WorkflowError, match="不得改变动作参考的真实时长"):
+        Workflow._reference_duration(metadata)
+
+    metadata["reference_duration_override"]["target_seconds"] = 14.968333333333334
+    assert Workflow._reference_duration(metadata) == 14.968333333333334
+
+    metadata["reference_duration_override"]["user_authorized"] = False
+    with pytest.raises(WorkflowError, match="时长例外必须有当前用户授权"):
+        Workflow._reference_duration(metadata)
+
+
 def test_validator_without_explicit_watermark_verification_is_not_success(project, tmp_path):
     path = tmp_path / "candidate.mp4"
     path.write_bytes(b"candidate")
@@ -539,6 +611,20 @@ def test_prepare_is_offline_and_never_reads_credentials(project):
     assert payload["element_fingerprint"]
 
 
+def test_validation_requires_actual_width_and_height_not_only_aspect_ratio(project, tmp_path):
+    candidate = tmp_path / "candidate.mp4"
+    candidate.write_bytes(b"local diagnostic candidate")
+    project.workflow.validator = lambda _path, **_kwargs: {
+        "ok": True,
+        "errors": [],
+        "aspect_ratio": "9:16",
+        "watermark_verification": "verified_no_watermark",
+    }
+
+    with pytest.raises(WorkflowError, match="width|height|宽度|高度"):
+        project.workflow._validate_video(candidate, watermark_verified=True)
+
+
 def test_save_prompt_persists_both_documents_and_the_exact_prompt_hash(project):
     run_dir = project.workflow.prepare("KF1")
     project.client.attach_run(run_dir)
@@ -548,16 +634,22 @@ def test_save_prompt_persists_both_documents_and_the_exact_prompt_hash(project):
     )
 
     prompt = (run_dir / "可灵提示词.md").read_text(encoding="utf-8")
+    final_prompt = (run_dir / "可灵MCP提交提示词.txt").read_bytes()
     assert "总时长：10 秒" in prompt
+    assert len(final_prompt) > 512
+    assert "固定 9:16" in prompt
+    assert "不得跟随横版动作参考改变输出方向" in prompt
+    assert final_prompt == (run_dir / "可灵提示词.md").read_bytes()
     assert run.prompt_sha256
     assert project.store.load(run_dir).prompt_sha256 == run.prompt_sha256
     assert project.store.load(run_dir).status is TaskStatus.WAITING_APPROVAL
     assert (run_dir / "动作分镜分析.md").is_file()
 
 
-def test_fractional_action_duration_is_rejected_before_any_paid_request(project):
+def test_fractional_action_duration_can_be_saved_without_any_paid_request(project, monkeypatch):
     run_dir = project.workflow.prepare("KF1")
     project.client.attach_run(run_dir)
+    monkeypatch.setattr(project.workflow, "_reference_duration", lambda _metadata: 4.5)
     fractional = [
         ShotPlan(
             1,
@@ -566,12 +658,19 @@ def test_fractional_action_duration_is_rejected_before_any_paid_request(project)
         )
     ]
 
-    with pytest.raises(WorkflowError, match="4.5 秒.*整数秒"):
-        project.workflow.save_prompt(run_dir, {"动作顺序": "原速站立"}, fractional)
+    saved = project.workflow.save_prompt(run_dir, {"动作顺序": "原速站立"}, fractional)
 
+    assert saved.status is TaskStatus.WAITING_APPROVAL
+    assert "总时长：4.5 秒" in (run_dir / "可灵提示词.md").read_text(encoding="utf-8")
+    project.workflow.record_role_step(
+        sku="KF1", version=run_dir.name, model="Sol", role="review",
+        reason="审核小数时长提示词", result="approved", evidence=saved.prompt_sha256,
+    )
+    with pytest.raises(WorkflowError, match="API.*整数秒.*4.5"):
+        project.workflow.generate("KF1", saved.prompt_sha256, paid_confirmation=True)
     assert project.client.create_element_calls == []
     assert project.client.create_video_calls == []
-    assert project.store.load(run_dir).status is TaskStatus.ANALYZING
+    assert project.store.load(run_dir).status is TaskStatus.WAITING_APPROVAL
 
 
 @pytest.mark.parametrize(
@@ -609,6 +708,7 @@ def test_save_prompt_preserves_conflicting_existing_output(project):
 
 def test_generate_requires_current_paid_confirmation_and_matching_prompt_hash(project):
     run_dir = prepare_waiting(project)
+    project.client.attach_run(run_dir)
     run = project.store.load(run_dir)
 
     with pytest.raises(ApprovalError, match="缺少用户当前明确的开始生成确认"):
@@ -645,19 +745,57 @@ def test_real_video_payload_contains_exact_confirmed_prompt_and_matching_sha(pro
     run_dir = prepare_waiting(project)
     project.client.attach_run(run_dir)
     run = project.store.load(run_dir)
-    confirmed = (run_dir / "可灵提示词.md").read_text(encoding="utf-8")
+    confirmed_bytes = (run_dir / "可灵MCP提交提示词.txt").read_bytes()
 
     project.workflow.generate("KF1", run.prompt_sha256, paid_confirmation=True)
 
     payload = project.client.create_video_calls[0]
-    expected_sha = hashlib.sha256(confirmed.encode("utf-8")).hexdigest()
-    prompts = (
-        [payload["prompt"]]
-        if isinstance(payload.get("prompt"), str)
-        else [shot["prompt"] for shot in payload["multi_prompt"]]
+    expected_sha = hashlib.sha256(confirmed_bytes).hexdigest()
+    assert payload["prompt"].encode("utf-8") == confirmed_bytes
+    assert payload["aspect_ratio"] == "9:16"
+    assert payload["multi_shot"] is False
+    assert expected_sha == run.prompt_sha256
+
+
+def test_generate_rejects_changed_final_prompt_before_any_paid_post(project):
+    run_dir = prepare_waiting(project)
+    project.client.attach_run(run_dir)
+    run = project.store.load(run_dir)
+    final_path = run_dir / "可灵MCP提交提示词.txt"
+    final_path.write_bytes(final_path.read_bytes() + "篡改".encode("utf-8"))
+
+    with pytest.raises(ApprovalError, match="最终提交提示词与审核版本不一致"):
+        project.workflow.generate("KF1", run.prompt_sha256, paid_confirmation=True)
+
+    assert project.client.create_element_calls == []
+    assert project.client.create_video_calls == []
+    assert project.creds.read_count == 0
+
+
+def test_mcp_retry_rejects_changed_final_prompt_before_creating_coordinator(project):
+    from kling_workflow.mcp_retry import InMemoryAssetCache
+
+    source_run = prepare_waiting(project)
+    (project.paths.materials / "KF1").mkdir(parents=True)
+    version_record = project.store.create_run("KF1")
+    run_dir = version_record.run_dir
+    for name in ("动作分镜分析.md", "可灵提示词.md", "可灵MCP提交提示词.txt", "动作分镜分析-输入.json"):
+        (run_dir / name).write_bytes((source_run / name).read_bytes())
+    metadata = project.workflow._read_metadata(source_run)
+    project.workflow._write_metadata(run_dir, metadata)
+    project.store.update(
+        run_dir,
+        status=TaskStatus.WAITING_APPROVAL,
+        prompt_sha256=metadata["prompt_sha256"],
     )
-    assert all(confirmed in prompt for prompt in prompts)
-    assert all(f"SHA-256: {expected_sha}" in prompt for prompt in prompts)
+    final_path = run_dir / "可灵MCP提交提示词.txt"
+    final_path.write_bytes(final_path.read_bytes() + "篡改".encode("utf-8"))
+
+    with pytest.raises(WorkflowError, match="最终提交提示词与审核版本不一致"):
+        project.workflow.create_mcp_retry_coordinator(
+            sku="KF1", version=run_dir.name,
+            cache=InMemoryAssetCache(), required_assets=("front.jpg",),
+        )
 
 
 def test_approval_rejects_pending_video_replaced_after_generation(project):
@@ -688,6 +826,87 @@ def test_approval_rejects_pending_video_replaced_after_generation(project):
         project.workflow.approve("KF1", "v001")
 
     assert not (project.root / "03_审核通过" / "KF1" / "KF1_v001.mp4").exists()
+
+
+def test_reject_archives_copy_and_reason_without_overwriting_and_logs_evidence(project, tmp_path):
+    sku_dir = project.root / "01_素材库" / "KF1"
+    sku_dir.mkdir(parents=True)
+    (sku_dir / "审核标准.txt").write_text("服装保持一致。", encoding="utf-8")
+    (sku_dir / "需求.txt").write_text(
+        "主参考图：主.jpg\n服装细节参考：细节.jpg\n场景参考：无\n动作参考视频：动作.mp4\n",
+        encoding="utf-8",
+    )
+    Image.new("RGB", (600, 900), (30, 60, 90)).save(sku_dir / "主.jpg")
+    Image.new("RGB", (600, 900), (90, 60, 30)).save(sku_dir / "细节.jpg")
+    (sku_dir / "动作.mp4").write_bytes(b"offline action fixture")
+    run_dir = project.workflow.prepare("KF1")
+    project.client.attach_run(run_dir)
+    prompt = project.workflow.save_prompt(
+        run_dir,
+        reviewed_gemini_analysis(run_dir, {"动作时间轴": "正面站立展示"}),
+        valid_shots(),
+    )
+    project.workflow.record_role_step(
+        sku="KF1", version=run_dir.name, model="Sol", role="review",
+        reason="审核成片提示词", result="approved", evidence=prompt.prompt_sha256,
+    )
+    project.workflow.generate("KF1", prompt.prompt_sha256, paid_confirmation=True)
+    source = project.root / "02_待审核" / "KF1" / "v001.mp4"
+    original = source.read_bytes()
+
+    manifest_path = project.root / "04_历史版本" / "KF1" / "group-0001.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(
+        json.dumps({
+            "sku": "KF1",
+            "group_id": "group-0001",
+            "source_folder": str(tmp_path / "source" / "KF1 3"),
+        }),
+        encoding="utf-8",
+    )
+    metadata = project.workflow._read_metadata(run_dir)
+    metadata.update({
+        "reference_group_id": "group-0001",
+        "reference_group_manifest": str(manifest_path.resolve()),
+    })
+    project.workflow._write_metadata(run_dir, metadata)
+
+    first_log = ProcessingLog.start(
+        project.root, command="reject", sku="KF1", version="v001",
+        network_mode="offline", paid_authorization_present=False,
+    )
+    project.workflow.processing_log = first_log
+    first = project.workflow.reject("KF1", "v001", "动作与参考不符")
+    first_log.finish(status="success", exit_code=0)
+    second_log = ProcessingLog.start(
+        project.root, command="reject", sku="KF1", version="v001",
+        network_mode="offline", paid_authorization_present=False,
+    )
+    project.workflow.processing_log = second_log
+    second = project.workflow.reject("KF1", "v001", "动作与参考不符")
+    second_log.finish(status="success", exit_code=0)
+
+    archive_dir = project.root / "02_待审核" / "00-gpt审核未通过" / "KF1 3"
+    assert Path(first["archive_file"]).parent == archive_dir
+    assert Path(first["archive_file"]).read_bytes() == original
+    assert Path(first["reason_file"]).read_text(encoding="utf-8").strip() == "动作与参考不符"
+    assert Path(second["archive_file"]).name == "v001 (2).mp4"
+    assert source.read_bytes() == original
+    assert project.store.load(run_dir).status is TaskStatus.COMPLETED
+
+    log_entries = [
+        json.loads(line)
+        for path in (project.root / "06_处理日志").glob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if json.loads(line).get("event") == "review_rejection_archived"
+    ]
+    assert len(log_entries) == 2
+    assert log_entries[0]["sku"] == "KF1"
+    assert log_entries[0]["reference_folder"] == "KF1 3"
+    assert log_entries[0]["source_video_path"] == str(source.resolve())
+    assert log_entries[0]["archive_video_path"] == first["archive_file"]
+    assert log_entries[0]["rejection_reason"] == "动作与参考不符"
+    assert log_entries[0]["recorded_at_utc"]
 
 
 def test_download_refuses_result_without_explicit_unwatermarked_marker(project):
@@ -1323,6 +1542,8 @@ def test_validation_crash_resumes_with_get_and_existing_download_only(project):
             "errors": [],
             "duration_seconds": 8.0,
             "aspect_ratio": f"{expected_aspect_ratio:.8f}:1",
+            "width": 900,
+            "height": 1600,
             "watermark_verification": "verified_no_watermark",
         }
 
@@ -1340,6 +1561,49 @@ def test_validation_crash_resumes_with_get_and_existing_download_only(project):
     assert len(project.client.download_calls) == 1
     assert calls["count"] == 2
     assert project.store.load(run_dir).status is TaskStatus.COMPLETED
+
+
+@pytest.mark.parametrize(("width", "height"), [(None, None), (1920, 1080)])
+def test_validated_download_recovery_rechecks_saved_real_dimensions_before_publish(
+    project, monkeypatch, width, height
+):
+    run_dir = prepare_waiting(project)
+    project.client.attach_run(run_dir)
+
+    def crash_before_publish(_candidate, _final):
+        raise SimulatedCrash()
+
+    monkeypatch.setattr(project.workflow, "_publish_video_candidate", crash_before_publish)
+    with pytest.raises(SimulatedCrash):
+        project.workflow.generate(
+            "KF1", project.store.load(run_dir).prompt_sha256, paid_confirmation=True
+        )
+
+    metadata = project.workflow._read_metadata(run_dir)
+    transaction = metadata["download_transaction"]
+    assert transaction["status"] == "validated"
+    candidate = run_dir / transaction["candidate"]
+    assert candidate.is_file()
+    validation = dict(transaction["validation"])
+    if width is None:
+        validation.pop("width", None)
+        validation.pop("height", None)
+    else:
+        validation["width"] = width
+        validation["height"] = height
+    transaction["validation"] = validation
+    metadata["video_report"]["validation"] = dict(validation)
+    project.workflow._write_metadata(run_dir, metadata)
+
+    with pytest.raises(WorkflowError, match="width < height"):
+        project.workflow.resume("KF1")
+
+    pending = project.root / "02_待审核" / "KF1" / f"{run_dir.name}.mp4"
+    assert candidate.is_file()
+    assert not pending.exists()
+    assert len(project.client.create_element_calls) == 1
+    assert len(project.client.create_video_calls) == 1
+    assert len(project.client.download_calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -1432,6 +1696,14 @@ def test_gemini_style_generation_publishes_only_to_pending_then_explicitly_appro
     assert audit_data["keyframes_available"] is False
     assert not list((project.root / "04_历史版本" / sku / "v001_问题截图").glob("*.jpg"))
 
+    _stamp_release_gates(
+        project.workflow,
+        run_dir,
+        sku,
+        "v001",
+        hashlib.sha256(pending.read_bytes()).hexdigest(),
+        prompt_sha,
+    )
     decision = project.workflow.approve(sku, "v001")
 
     assert decision["approval_decision"] == "审核通过"
@@ -1492,6 +1764,7 @@ def test_external_api_task_uses_local_version_prompt_hash_and_pending_gate(proje
     project.workflow.validator = lambda path, **kwargs: {
         "ok": True, "errors": [], "duration_seconds": 8.0,
         "aspect_ratio": "0.66666667:1",
+        "width": 600, "height": 900,
     }
 
     external_video = tmp_path / "mcp-result.mp4"
@@ -1517,6 +1790,57 @@ def test_external_api_task_uses_local_version_prompt_hash_and_pending_gate(proje
     assert project.creds.read_count == 0
     assert project.client.create_video_calls == []
     assert project.client.download_calls == []
+
+
+def test_landscape_external_result_stays_diagnostic_and_never_reaches_pending(project, tmp_path):
+    sku = "KF4"
+    sku_dir = project.root / "01_素材库" / sku
+    sku_dir.mkdir(parents=True)
+    (sku_dir / "需求.txt").write_text(
+        "主参考图：主.jpg\n服装细节参考：细节.jpg\n场景参考：场景.jpg\n动作参考视频：动作.mp4\n",
+        encoding="utf-8",
+    )
+    (sku_dir / "审核标准.txt").write_text("服装和动作按参考保持一致。", encoding="utf-8")
+    for name in ("主.jpg", "细节.jpg", "场景.jpg"):
+        Image.new("RGB", (600, 900), (20, 40, 60)).save(sku_dir / name)
+    (sku_dir / "动作.mp4").write_bytes(b"offline action fixture")
+    run_dir = project.workflow.prepare(sku)
+    saved = project.workflow.save_prompt(run_dir, reviewed_gemini_analysis(run_dir), valid_shots())
+    project.workflow.record_role_step(
+        sku=sku, version=run_dir.name, model="Sol", role="review",
+        reason="复核最终提示词", result="approved", evidence=saved.prompt_sha256,
+    )
+    project.workflow.register_external_task(
+        sku=sku, version="v001", prompt_sha256=saved.prompt_sha256,
+        task_id="mcp-task-landscape", external_task_id="mcp-external-landscape",
+        paid_confirmation=True, provider="api",
+    )
+    project.client.video_query_response = RemoteVideo(
+        "mcp-task-landscape", "succeed", external_task_id="mcp-external-landscape",
+        watermark_enabled=False,
+    )
+    project.workflow.resume(sku)
+    project.workflow.validator = lambda _path, **_kwargs: {
+        "ok": True, "errors": [], "width": 1920, "height": 1080,
+        "aspect_ratio": "16:9", "watermark_verification": "verified_no_watermark",
+    }
+    external_video = tmp_path / "landscape.mp4"
+    external_video.write_bytes(b"diagnostic landscape result")
+
+    with pytest.raises(WorkflowError, match="width < height"):
+        project.workflow.complete_external_task(
+            sku=sku, version="v001", task_id="mcp-task-landscape", video_path=external_video,
+        )
+
+    pending = project.root / "02_待审核" / sku / "v001.mp4"
+    metadata = project.workflow._read_metadata(run_dir)
+    transaction = metadata["download_transaction"]
+    candidate = run_dir / transaction["candidate"]
+    assert not pending.exists()
+    assert candidate.is_file()
+    assert metadata["stage"] == "validation_pending"
+    assert transaction["source"] == "local_external_result"
+    assert project.store.load(run_dir).status is not TaskStatus.COMPLETED
 
 
 def test_saving_real_structured_semantic_review_promotes_existing_decode_cache(project):

@@ -1,0 +1,36 @@
+subject_definitions:
+<Subject 1> is the girl in <Picture 1>: about eight, long dark-brown hair, a cornflower-blue beret, thin round glasses, a soft smile.
+<Subject 2> is her outfit in <Picture 1>, <Picture 2>: pastel-pink quilted hooded puffer, square quilting, a grey teddy-bear appliqué on her left chest pocket, five pale snaps, two flap pockets; grey pleated skirt; dark-grey leggings; ribbed pink leg warmers; pink snow boots; its back in <Picture 4> is plain pink with the same quilting.
+<Subject 3> is the setting in <Picture 1>: a children's boutique, white tiled floor, pale-wood counter with white panels, a folding screen with small posters, a pale-wood table and two chairs at the left, a glass wall at the right.
+<Subject 4> is the motion of <Video 1>, 0.0-4.9 s: rhythm, weight shift, turn direction, step length.
+<Picture 3> is the storyboard for [Shot 1], 0.0-10.0 s.
+<Audio 1> is the sync track of <Video 1>.
+
+summary:
+[reference generation + audio reference] One continuous ten-second vertical shot of <Subject 1> in <Subject 3> wearing <Subject 2>, following <Subject 4> for 4.9 s then <Picture 3>.
+
+retention_analysis:
+<Subject 1>: fully_preserved - face, glasses, beret, hair.
+<Subject 2>: fully_preserved - bear appliqué, snaps, quilting, skirt, leggings, leg warmers, boots.
+<Subject 3>: fully_preserved - floor, counter, screen, table, chairs, glass wall.
+<Subject 4>: partially_preserved - rhythm, turn, weight shift reused; its navy tracksuit and bedroom dropped.
+<Picture 3>: partially_preserved - pose timing reused; its outfit and room dropped.
+<Audio 1>: reference - ambience only.
+
+detailed_description:
+Handheld phone footage, soft indoor daylight. [Shot 1] Full-body vertical frame, head to shoes, in <Subject 3> wearing <Subject 2>. Handheld phone camera, not a tripod: faint tremor, wrist drift, slight roll; never a push-in, zoom, cut or second shot. She never sits, crouches or leans on the chair; hands empty.
+00:00.000 Back to the lens, arms hanging, weight on the left foot; dust drifts in the light.
+00:01.600 Still back, weight rolls onto the right foot, hair swaying.
+00:02.800 Shoulders lead, she turns right into three-quarters.
+00:03.600 Facing lens, both hands come up in front of her shoulders, palms out.
+00:05.000 The hands sweep outward to waist width.
+00:06.400 They keep rising to shoulder height, palms forward.
+00:07.800 The left arm drops; the right arm alone stays out to the side.
+00:09.000 Both hands rise beside her head, smile, held to 00:10.000.
+The two-hand raise happens exactly twice, at 00:03.600 and 00:09.000; the arm sweep once, the turn once; nothing repeats a third time or fills the middle as a transition. Only she is present: no second person, face swap, outfit change, fused or extra limb. <Subject 2> identical throughout.
+
+overall_soundscape:
+Quiet shop tone, faint footsteps, soft hum.
+
+non_diegetic_music:
+N/A

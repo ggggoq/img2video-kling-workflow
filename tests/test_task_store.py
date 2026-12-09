@@ -150,3 +150,27 @@ def test_update_is_atomic_and_preserves_existing_fields(tmp_path):
     assert loaded.sku == "KF123456"
     assert payload["status"] == "等待用户确认"
     assert not list(run.run_dir.glob("*.tmp"))
+
+
+def test_update_reloads_and_rejects_a_mismatched_committed_record(
+    tmp_path, monkeypatch
+):
+    import kling_workflow.task_store as task_store
+
+    store = TaskStore(ProjectPaths(tmp_path))
+    run = store.create_run(
+        "KF123456",
+        now=datetime(2026, 10, 23, 9, 30, tzinfo=timezone.utc),
+    )
+    original_atomic_json = task_store._atomic_json
+
+    def corrupt_after_replace(path, payload):
+        original_atomic_json(path, payload)
+        committed = json.loads(path.read_text(encoding="utf-8"))
+        committed["video_task_id"] = "different-task"
+        path.write_text(json.dumps(committed), encoding="utf-8")
+
+    monkeypatch.setattr(task_store, "_atomic_json", corrupt_after_replace)
+
+    with pytest.raises(RuntimeError, match="写入后校验"):
+        store.update(run.run_dir, video_task_id="task-expected")

@@ -1,16 +1,270 @@
+import json
 from pathlib import Path
 
 from PIL import Image
 import pytest
 
 import kling_workflow.importer as importer_module
-from kling_workflow.importer import infer_sku, import_and_prepare, import_standard_folder, preflight_current_sku_folder, suggest_standard_names
+from kling_workflow.importer import (
+    infer_sku,
+    import_and_prepare,
+    import_standard_folder,
+    prepare_existing_reference_group,
+    preflight_current_sku_folder,
+    suggest_standard_names,
+)
 from kling_workflow.models import ProjectPaths
+from kling_workflow.reference_groups import (
+    find_prepared_reference_group_runs,
+    select_numbered_reference_groups,
+)
 from kling_workflow.workflow import Workflow, WorkflowError
 from test_gemini_parity import _offline_analyzer
 
 
 SKU = "YF96400660"
+
+
+def test_select_numbered_reference_groups_without_number_returns_all_direct_children(tmp_path):
+    materials = tmp_path / "01_素材库"
+    parent = materials / SKU
+    parent.mkdir(parents=True)
+    for number in (10, 2, 1):
+        child = parent / f"{SKU} {number}"
+        child.mkdir()
+        (child / f"{SKU}_动作参考_01.mp4").write_bytes(b"video")
+    (parent / "历史资料").mkdir()
+    (materials / "OTHER").mkdir()
+
+    result = select_numbered_reference_groups(materials, SKU)
+
+    assert result["mode"] == "all"
+    assert [item["number"] for item in result["groups"]] == [1, 2, 10]
+    assert [Path(item["path"]).name for item in result["groups"]] == [
+        f"{SKU} 1", f"{SKU} 2", f"{SKU} 10"
+    ]
+
+
+def test_select_reference_groups_accepts_numeric_direct_child_names(tmp_path):
+    materials = tmp_path / "01_素材库"
+    parent = materials / SKU
+    for name in ("1", "2", "3"):
+        (parent / name).mkdir(parents=True, exist_ok=True)
+
+    result = select_numbered_reference_groups(materials, SKU)
+
+    assert result["missing"] is None
+    assert [(item["number"], item["name"]) for item in result["groups"]] == [
+        (1, "1"),
+        (2, "2"),
+        (3, "3"),
+    ]
+
+
+def test_select_numeric_reference_group_with_number_returns_only_exact_child(tmp_path):
+    materials = tmp_path / "01_素材库"
+    parent = materials / SKU
+    for name in ("1", "2", "3"):
+        (parent / name).mkdir(parents=True, exist_ok=True)
+
+    result = select_numbered_reference_groups(materials, SKU, requested_number=2)
+
+    assert result["missing"] is None
+    assert [(item["number"], item["name"]) for item in result["groups"]] == [(2, "2")]
+
+
+def test_select_numbered_reference_groups_with_number_returns_only_exact_child(tmp_path):
+    parent = tmp_path / "01_素材库" / SKU
+    (parent / f"{SKU} 9").mkdir(parents=True)
+    (parent / f"{SKU} 10").mkdir()
+
+    result = select_numbered_reference_groups(tmp_path / "01_素材库", SKU, requested_number="9")
+
+    assert result["mode"] == "one"
+    assert [item["number"] for item in result["groups"]] == [9]
+    assert result["missing"] is None
+
+
+def test_select_numbered_reference_groups_missing_explicit_child_is_fail_closed(tmp_path):
+    parent = tmp_path / "01_素材库" / SKU
+    parent.mkdir(parents=True)
+    (parent / f"{SKU} 8").mkdir()
+
+    result = select_numbered_reference_groups(tmp_path / "01_素材库", SKU, requested_number=9)
+
+    assert result == {
+        "mode": "one",
+        "sku": SKU,
+        "parent": str(parent.resolve()),
+        "groups": [],
+        "missing": f"{SKU} 9",
+    }
+
+
+def test_find_prepared_reference_group_runs_keeps_each_numbered_child_isolated(tmp_path):
+    materials = tmp_path / "01_素材库"
+    history = tmp_path / "04_历史版本"
+    parent = materials / "KF1"
+    first = parent / "KF1 2"
+    second = parent / "KF1 9"
+    first.mkdir(parents=True)
+    second.mkdir()
+    history_sku = history / "KF1"
+    history_sku.mkdir(parents=True)
+    for group_id, source, version, sha in (
+        ("group-0001", first, "v001", "1" * 64),
+        ("group-0002", second, "v002", "2" * 64),
+    ):
+        manifest = history_sku / f"{group_id}.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "group_id": group_id,
+                    "sku": "KF1",
+                    "source_folder": str(source.resolve()),
+                    "video_version": version,
+                    "video_versions": [{"version": version, "group_id": group_id}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        workflow_dir = history_sku / ".workflow" / version
+        workflow_dir.mkdir(parents=True)
+        (history_sku / f"{version}.json").write_text(
+            json.dumps(
+                {
+                    "sku": "KF1",
+                    "run_dir": str(workflow_dir.resolve()),
+                    "status": "等待用户确认",
+                    "prompt_sha256": sha,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (workflow_dir / "workflow.json").write_text(
+            json.dumps(
+                {
+                    "sku": "KF1",
+                    "reference_group_id": group_id,
+                    "reference_group_manifest": str(manifest.resolve()),
+                    "prompt_sha256": sha,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    result = find_prepared_reference_group_runs(materials, history, "KF1")
+
+    assert result["ready"] is True
+    assert [item["number"] for item in result["candidates"]] == [2, 9]
+    assert [item["version"] for item in result["candidates"]] == ["v001", "v002"]
+    assert result["missing_preparation"] == []
+
+
+def test_find_prepared_reference_group_runs_reports_unprepared_child_without_fallback(tmp_path):
+    materials = tmp_path / "01_素材库"
+    history = tmp_path / "04_历史版本"
+    (materials / "KF1" / "KF1 9").mkdir(parents=True)
+
+    result = find_prepared_reference_group_runs(materials, history, "KF1", requested_number=9)
+
+    assert result["ready"] is False
+    assert result["candidates"] == []
+    assert result["missing_preparation"] == ["KF1 9"]
+
+
+def test_import_nested_numbered_reference_group_allows_direct_child_source(tmp_path):
+    paths = ProjectPaths(tmp_path / "project")
+    paths.root.mkdir()
+    child = paths.materials / SKU / f"{SKU} 9"
+    child.mkdir(parents=True)
+    Image.new("RGB", (400, 600), (20, 30, 40)).save(child / "main.jpg")
+    Image.new("RGB", (400, 600), (40, 30, 20)).save(child / "detail.jpg")
+    (child / "motion.mp4").write_bytes(b"video")
+
+    result = import_standard_folder(
+        child,
+        SKU,
+        paths,
+        role_assignments={
+            "main.jpg": "主参考图",
+            "detail.jpg": "服装细节_正面",
+            "motion.mp4": "动作参考视频",
+        },
+        video_probe=lambda _path: True,
+    )
+
+    assert result["ok"] is True
+    assert result["group_id"] == "group-0001"
+    assert Path(result["materials_folder"]) == paths.materials / SKU
+    assert (paths.materials / SKU / f"{SKU}_主参考图_01.jpg").is_file()
+    assert (child / "main.jpg").is_file()
+
+    workflow = Workflow(paths, video_analyzer=_offline_analyzer)
+    run_dir = workflow.prepare(SKU, reference_group=Path(result["group_manifest"]))
+    metadata = workflow._read_metadata(run_dir)
+    assert metadata["reference_group_id"] == "group-0001"
+
+
+def test_import_normalizes_mislabelled_png_without_touching_source(tmp_path):
+    paths = ProjectPaths(tmp_path / "project")
+    paths.root.mkdir()
+    child = tmp_path / "source" / f"{SKU} 9"
+    child.mkdir(parents=True)
+    image = child / "main.jpg"
+    Image.new("RGB", (400, 600), (20, 30, 40)).save(image, format="PNG")
+    original = image.read_bytes()
+    (child / "motion.mp4").write_bytes(b"video")
+
+    result = import_standard_folder(
+        child,
+        SKU,
+        paths,
+        role_assignments={"main.jpg": "主参考图", "motion.mp4": "动作参考视频"},
+        video_probe=lambda _path: True,
+    )
+
+    assert result["name_mapping"]["main.jpg"] == f"{SKU}_主参考图_01.png"
+    assert (paths.materials / SKU / f"{SKU}_主参考图_01.png").read_bytes() == original
+    assert image.read_bytes() == original
+
+
+def test_import_and_prepare_keeps_scene_reference_in_manifest_but_limits_element_to_four_images(tmp_path):
+    source = tmp_path / "source" / f"{SKU} 9"
+    source.mkdir(parents=True)
+    roles = {
+        "main.jpg": "主参考图",
+        "front.jpg": "服装细节_正面",
+        "back.jpg": "服装细节_背面",
+        "fabric.jpg": "服装细节_面料",
+        "scene.jpg": "场景参考",
+        "motion.mp4": "动作参考视频",
+    }
+    for name in roles:
+        if name.endswith(".jpg"):
+            Image.new("RGB", (400, 600), (20, 30, 40)).save(source / name)
+        else:
+            (source / name).write_bytes(b"video")
+    paths = ProjectPaths(tmp_path / "project")
+    workflow = Workflow(paths, video_analyzer=_offline_analyzer)
+
+    result = import_and_prepare(
+        source,
+        SKU,
+        workflow,
+        role_assignments=roles,
+        video_probe=lambda _path: True,
+    )
+
+    metadata = workflow._read_metadata(Path(result["run_dir"]))
+    assert len(metadata["prepared"]["references"]) == 3
+    assert all(item["role"] != "场景参考" for item in metadata["prepared"]["references"])
+    assert metadata["material_roles"]["场景参考"]
+    scene_manifest = json.loads(
+        (Path(result["run_dir"]) / "scene_image_manifest.json").read_text(encoding="utf-8")
+    )
+    assert [row["filename"] for row in scene_manifest["images"]] == metadata["material_roles"]["场景参考"]
+    assert metadata["element_excluded_scene_references"] == metadata["material_roles"]["场景参考"]
 
 
 def test_current_sku_preflight_does_not_read_sibling_or_nested_sku_files(tmp_path):
@@ -452,6 +706,54 @@ def test_import_and_prepare_analyzes_only_new_group_and_binds_version(tmp_path):
     assert [Path(row["path"]).name for row in metadata["video_manifest"]["videos"]] == [
         f"{SKU}_动作参考_01.mp4"
     ]
+
+
+def test_prepare_existing_reference_group_creates_new_version_without_duplicate_group(tmp_path):
+    source = tmp_path / "source" / SKU
+    source.mkdir(parents=True)
+    Image.new("RGB", (400, 600), (10, 20, 30)).save(source / "front.jpg")
+    Image.new("RGB", (400, 600), (30, 20, 10)).save(source / "scene.png")
+    (source / "motion.mp4").write_bytes(b"local motion")
+    paths = ProjectPaths(tmp_path / "project")
+    workflow = Workflow(paths, video_analyzer=_offline_analyzer)
+    first = import_and_prepare(
+        source,
+        SKU,
+        workflow,
+        role_assignments={
+            "front.jpg": "主参考图",
+            "scene.png": "场景参考",
+            "motion.mp4": "动作参考视频",
+        },
+        video_probe=lambda _path: True,
+    )
+    manifest = Path(first["group_manifest"])
+    original_materials = {
+        path.name: path.read_bytes()
+        for path in (paths.materials / SKU).iterdir()
+        if path.is_file()
+    }
+
+    second = prepare_existing_reference_group(manifest, SKU, workflow)
+
+    assert second["version"] == "v002"
+    assert second["group_id"] == "group-0001"
+    assert [path.name for path in (paths.history / SKU).glob("group-*.json")] == [
+        "group-0001.json"
+    ]
+    record = json.loads(manifest.read_text(encoding="utf-8"))
+    assert record["video_version"] == "v002"
+    assert [item["version"] for item in record["video_versions"]] == ["v001", "v002"]
+    metadata = workflow._read_metadata(Path(second["run_dir"]))
+    assert metadata["reference_group_id"] == "group-0001"
+    assert metadata["reference_group_sha256"] == __import__("hashlib").sha256(
+        manifest.read_bytes()
+    ).hexdigest()
+    assert {
+        path.name: path.read_bytes()
+        for path in (paths.materials / SKU).iterdir()
+        if path.is_file()
+    } == original_materials
 
 
 def test_import_and_prepare_passes_explicit_role_mapping_into_offline_analysis(tmp_path):

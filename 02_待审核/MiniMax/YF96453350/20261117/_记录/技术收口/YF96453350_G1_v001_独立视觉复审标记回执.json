@@ -1,0 +1,13 @@
+{
+  "sku": "YF96453350",
+  "group": 1,
+  "version": "v001",
+  "state": "visual_gate_failed_pending_review",
+  "visual_reason": "新增前景人物及手机，且丢失源动作。",
+  "direct_relative": "02_待审核\\MiniMax\\YF96453350\\20261117\\00_直接看成片\\YF96453350_G1_v001_未通过-待复审_同组原音.mp4",
+  "direct_sha256": "3d28f811af7ffe86422dd35242816f9a4ed92a3484800f8e0527aac7cf621b28",
+  "replaces_pending_path": "02_待审核\\MiniMax\\YF96453350\\20261117\\00_直接看成片\\YF96453350_G1_v001_待审核_同组原音.mp4",
+  "verified_audio": "same_group_original",
+  "technical": "240 frames / 10 seconds / 768x1344",
+  "time_recorded_utc": "2026-11-17T02:06:49.7128764Z"
+}

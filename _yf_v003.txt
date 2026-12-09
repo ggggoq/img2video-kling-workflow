@@ -1,0 +1,36 @@
+subject_definitions:
+<Subject 1> is the girl in <Picture 1>: about eight, long dark hair, no hat, rosy cheeks, a bright smile.
+<Subject 2> is her outfit in <Picture 1>, <Picture 2>: pastel-pink quilted hooded puffer, square quilting, a grey teddy-bear appliqué on her left chest pocket, five pale snaps, two flap pockets; grey pleated skirt; dark-grey leggings; ribbed pink leg warmers; pink snow boots; a small pink shoulder bag; its back in <Picture 4> is plain pink with the same quilting.
+<Subject 3> is the setting in <Picture 1>: a wall of stacked round cabin logs, a wooden post, packed snow with dry grass, a pale winter sky.
+<Subject 4> is the motion of <Video 1>, 0.0-4.9 s: rhythm, arm swing, turn direction, step length.
+<Picture 3> is the storyboard for [Shot 1], 0.0-10.0 s.
+<Audio 1> is the sync track of <Video 1>.
+
+summary:
+[reference generation + audio reference] One continuous ten-second vertical shot of <Subject 1> in <Subject 3> wearing <Subject 2>, following <Subject 4> for 4.9 s then <Picture 3>.
+
+retention_analysis:
+<Subject 1>: fully_preserved - face, loose hair, no hat.
+<Subject 2>: fully_preserved - bear appliqué, snaps, quilting, skirt, leggings, leg warmers, boots, bag.
+<Subject 3>: fully_preserved - log wall, post, snow, grass, sky.
+<Subject 4>: partially_preserved - rhythm and turn reused; its beret, mittens, reindeer sweater and park dropped.
+<Picture 3>: partially_preserved - pose timing reused; its outfit and park dropped.
+<Audio 1>: reference - ambience only.
+
+detailed_description:
+Handheld phone footage, flat winter daylight. [Shot 1] Full-body vertical frame, head to shoes, in <Subject 3> wearing <Subject 2>. Handheld phone camera, not a tripod: faint tremor, wrist drift, slight roll; never a push-in, zoom, cut or second shot. Snow keeps drifting past and the dry grass moves; she never sits on the logs or leans on the post.
+00:00.000 Facing lens, both arms spread to waist height, palms open.
+00:01.400 Right foot steps forward, body easing sideways.
+00:02.600 She turns right, easing into profile, arms low.
+00:03.800 Back view, walking two steps along the logs.
+00:05.000 Still walking, arms swinging.
+00:06.200 Her steps slow, still in profile.
+00:07.400 She comes back round to the lens.
+00:08.600 Facing lens, arms at her sides, smile held to 00:10.000.
+The spread arms happen once, the step once, one turn each way; nothing repeats or pads the middle. Only she is present: no second person, face swap, outfit change, fused or extra limb. <Subject 2> identical throughout.
+
+overall_soundscape:
+Cold open air, light wind, snow crunch, distant birds.
+
+non_diegetic_music:
+N/A

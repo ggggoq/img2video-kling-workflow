@@ -50,11 +50,44 @@ def _validate_sku_segment(sku: str) -> None:
 
 def _atomic_json(path: Path, payload: dict[str, object]) -> None:
     temp = path.with_suffix(path.suffix + ".tmp")
-    with temp.open("w", encoding="utf-8", newline="\n") as stream:
-        json.dump(payload, stream, ensure_ascii=False, indent=2)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temp, path)
+    try:
+        with temp.open("w", encoding="utf-8", newline="\n") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _replace_write_through(temp, path)
+        if os.name != "nt":
+            with path.open("rb") as committed:
+                os.fsync(committed.fileno())
+            descriptor = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+    finally:
+        try:
+            temp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _replace_write_through(source: Path, target: Path) -> None:
+    if os.name != "nt":
+        os.replace(source, target)
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    move_file = kernel32.MoveFileExW
+    move_file.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD)
+    move_file.restype = wintypes.BOOL
+    replace_existing = 0x1
+    write_through = 0x8
+    if not move_file(str(source), str(target), replace_existing | write_through):
+        error = ctypes.get_last_error()
+        raise OSError(error, ctypes.FormatError(error), str(target))
 
 
 def _record_path(run_dir: Path) -> Path:
@@ -168,8 +201,12 @@ class TaskStore:
             if value is not None:
                 setattr(record, name, value)
 
-        _atomic_json(_record_path(run_dir), self._payload(record))
-        return record
+        expected = self._payload(record)
+        _atomic_json(_record_path(run_dir), expected)
+        committed = self.load(run_dir)
+        if self._payload(committed) != expected:
+            raise RuntimeError("任务记录写入后校验失败")
+        return committed
 
     @staticmethod
     def _payload(record: RunRecord) -> dict[str, object]:

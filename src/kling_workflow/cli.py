@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import gc
+import hashlib
 import json
 import math
 import os
@@ -18,14 +20,30 @@ from pathlib import PureWindowsPath
 from typing import Mapping
 
 from .client import BASE_URL, ConnectionResult, KlingClient, KlingError
+from .connector_prompt import build_connector_prompt
+from .prompting import PromptError
 from .credentials import CredentialStore
 from .importer import ImportError as FolderImportError
-from .importer import import_and_prepare, infer_sku, preflight_current_sku_folder, suggest_standard_names
+from .importer import (
+    import_and_prepare,
+    infer_sku,
+    prepare_existing_reference_group,
+    preflight_current_sku_folder,
+    suggest_standard_names,
+)
 from .models import ProjectPaths, RunRecord, ShotPlan
 from .processing_log import ProcessingLog, ProcessingLogError
+from .reference_groups import (
+    find_prepared_reference_group_runs,
+    select_numbered_reference_groups,
+)
 from .task_store import TaskStore
 from .validation import validate_video
-from .workflow import Workflow
+from .workflow import Workflow, WorkflowError
+from .provider_config import (
+    load_provider_config, ProviderContractError, PROVIDER_SAFE_MESSAGES,
+    CONNECTION_UNDOCUMENTED, EXTERNAL_TASK_BLOCKED, require_generation_contract,
+)
 
 
 _PROMPT_SHA = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -49,7 +67,9 @@ _KNOWN_COMMANDS = frozenset(
         "prepare",
         "suggest-names",
         "classify-sku",
+        "select-reference-groups",
         "import-and-prepare",
+        "reprepare-reference-group",
         "register-external-task",
         "complete-external-task",
         "resume-local-validation",
@@ -59,8 +79,12 @@ _KNOWN_COMMANDS = frozenset(
         "credential-status",
         "credential-set",
         "check-connection",
+        "provider-status",
+        "resolve-creation-unknown",
         "generate",
+        "batch-generate",
         "approve",
+        "reject",
         "resume",
     }
 )
@@ -71,6 +95,7 @@ _PROCESSING_LOG_START_ERROR = "无法安全写入处理日志，操作未执行"
 _PROCESSING_LOG_FINISH_ERROR = "处理可能已经执行，但结束日志写入失败；请核对本地任务记录，禁止自动重试"
 _USAGE_ERROR = "命令参数无效，请按固定命令格式重新输入"
 _PAID_CONFIRMATION_ERROR = "开始生成必须提供 --confirm-paid-request"
+_BATCH_STOPPED_ERROR = "当前参考组未取得可安全续查的任务编号；批量已停止，后续参考组未提交"
 _CONNECTION_FAILURE_BY_KIND = {
     "credential": "无法读取可灵凭据，请重新设置凭据",
     "auth": "可灵鉴权失败，请检查凭据和接口权限",
@@ -93,6 +118,7 @@ _CLI_FAILURE_MESSAGES = frozenset(
         "提示词 SHA 必须是 64 位十六进制字符串",
         "不支持的固定命令",
         "本地任务返回的数据结构无效",
+        "Seedance 本地深度预检不可用",
         *_CONNECTION_FAILURE_BY_KIND.values(),
         "项目目录不存在或包含链接/重解析点",
         "固定项目目录必须是普通目录",
@@ -126,6 +152,12 @@ class _CliUsageError(Exception):
 
 class _CliFailure(Exception):
     pass
+
+
+class _BatchSubmissionStopped(Exception):
+    def __init__(self, result: dict[str, object]) -> None:
+        super().__init__(_BATCH_STOPPED_ERROR)
+        self.result = result
 
 
 class _FixedArgumentParser(argparse.ArgumentParser):
@@ -226,20 +258,48 @@ def _make_workflow(
     processing_log: ProcessingLog | None = None,
 ) -> Workflow:
     paths = ProjectPaths(Path(root))
-    return Workflow(
+    def _validate_candidate(path, expected_aspect_ratio=9 / 16, require_audio=False):
+        kwargs = {
+            "expected_aspect_ratio": expected_aspect_ratio,
+            "write_report": False,
+        }
+        if require_audio:
+            kwargs["require_audio"] = True
+        return validate_video(path, **kwargs)
+
+    provider_config = load_provider_config(root)
+    workflow_class = Workflow
+    provider_kwargs = {}
+    if provider_config.provider == "aimaxhug":
+        from .seedance_workflow import SeedanceWorkflow
+        workflow_class = SeedanceWorkflow
+        provider_kwargs["provider_config"] = provider_config
+    return workflow_class(
         paths,
         store=TaskStore(paths),
         credential_store=store,
         client=client,
         validator=(
-            lambda path, expected_aspect_ratio=9 / 16: validate_video(
-                path,
-                expected_aspect_ratio=expected_aspect_ratio,
-                write_report=False,
-            )
+            _validate_candidate
         ) if online or local_validation else None,
         processing_log=processing_log,
+        **provider_kwargs,
     )
+
+
+@contextmanager
+def _generation_workflow(root, provider_config, processing_log):
+    if provider_config.provider == "aimaxhug":
+        # The Seedance coordinator owns its lazy client and uploader. Even after
+        # the contract gate is opened, no legacy credential factory is reached.
+        yield _make_workflow(root, online=True, processing_log=processing_log)
+        return
+    store = _make_credential_store()
+    client = _make_client(store)
+    try:
+        yield _make_workflow(root, store, client, online=True, processing_log=processing_log)
+    finally:
+        _close_client(client)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -260,10 +320,18 @@ def _build_parser() -> argparse.ArgumentParser:
     classify = sub.add_parser("classify-sku", add_help=False)
     classify.add_argument("--sku", required=True)
 
+    select_groups = sub.add_parser("select-reference-groups", add_help=False)
+    select_groups.add_argument("--sku", required=True)
+    select_groups.add_argument("--number")
+
     import_prepare = sub.add_parser("import-and-prepare", add_help=False)
     import_prepare.add_argument("--source", type=Path, required=True)
     import_prepare.add_argument("--sku", required=True)
     import_prepare.add_argument("--roles-json")
+
+    reprepare_group = sub.add_parser("reprepare-reference-group", add_help=False)
+    reprepare_group.add_argument("--manifest", type=Path, required=True)
+    reprepare_group.add_argument("--sku", required=True)
 
     external = sub.add_parser("register-external-task", add_help=False)
     external.add_argument("--sku", required=True)
@@ -306,15 +374,53 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("credential-status", add_help=False)
     sub.add_parser("credential-set", add_help=False)
     sub.add_parser("check-connection", add_help=False)
+    sub.add_parser("provider-status", add_help=False)
+
+    resolve_unknown = sub.add_parser("resolve-creation-unknown", add_help=False)
+    resolve_unknown.add_argument("--sku", required=True)
+    resolve_unknown.add_argument("--version", required=True)
+    resolve_unknown.add_argument(
+        "--confirm-no-task-no-charge", action="store_true", required=True
+    )
 
     generate = sub.add_parser("generate", add_help=False)
     generate.add_argument("--sku", required=True)
     generate.add_argument("--prompt-sha", required=True)
     generate.add_argument("--confirm-paid-request", action="store_true", required=True)
 
+    batch_generate = sub.add_parser("batch-generate", add_help=False)
+    batch_generate.add_argument("--sku", required=True)
+    batch_generate.add_argument("--number")
+    batch_generate.add_argument("--confirm-paid-request", action="store_true", required=True)
+
+    refresh_prompt = sub.add_parser("refresh-prompt", add_help=False)
+    refresh_prompt.add_argument("--sku", required=True)
+    refresh_prompt.add_argument("--version", required=True)
+
+    audio_gate = sub.add_parser("audio-gate", add_help=False)
+    audio_gate.add_argument("--sku", required=True)
+    audio_gate.add_argument("--version", required=True)
+    audio_gate.add_argument("--video-path", type=Path)
+    audio_gate.add_argument("--ffmpeg")
+
+    connector_prompt = sub.add_parser("connector-prompt", add_help=False)
+    connector_prompt.add_argument("--sku", required=True)
+    connector_prompt.add_argument("--version", required=True)
+    connector_prompt.add_argument("--element-id", required=True)
+
+    record_review = sub.add_parser("record-review", add_help=False)
+    record_review.add_argument("--sku", required=True)
+    record_review.add_argument("--version", required=True)
+    record_review.add_argument("--record", type=Path, required=True)
+
     approve = sub.add_parser("approve", add_help=False)
     approve.add_argument("--sku", required=True)
     approve.add_argument("--version", required=True)
+
+    reject = sub.add_parser("reject", add_help=False)
+    reject.add_argument("--sku", required=True)
+    reject.add_argument("--version", required=True)
+    reject.add_argument("--reason", required=True)
 
     resume = sub.add_parser("resume", add_help=False)
     resume.add_argument("--sku", required=True)
@@ -367,6 +473,11 @@ def _execute_with_unraisable_guard(
             except _CliFailure as error:
                 message = _safe_cli_message(error, _CLI_FAILURE_MESSAGES, _GENERIC_ERROR)
                 outcome = (2, None, message)
+            except ProviderContractError as error:
+                message = _safe_cli_message(error, PROVIDER_SAFE_MESSAGES, _GENERIC_ERROR)
+                outcome = (2, None, message)
+            except _BatchSubmissionStopped as error:
+                outcome = (2, _json_line(error.result), _BATCH_STOPPED_ERROR)
             except FolderImportError as error:
                 message = str(error).strip()
                 if not message or len(message) > 512 or "\\" in message or ":\\" in message:
@@ -421,7 +532,7 @@ def _safe_arg_value(argv: tuple[str, ...], flag: str, pattern: re.Pattern[str]) 
 def _start_processing_log(root: Path, argv: tuple[str, ...]) -> ProcessingLog:
     requested_command = argv[0] if argv else "unknown"
     command = requested_command if requested_command in _KNOWN_COMMANDS else "unknown"
-    paid_commands = {"generate", "register-external-task"}
+    paid_commands = {"generate", "batch-generate", "register-external-task"}
     read_only_commands = {"check-connection", "resume"}
     if command in paid_commands:
         network_mode = "paid"
@@ -467,6 +578,133 @@ def _safe_cli_message(
     return fallback
 
 
+def _preflight_generation(
+    root: Path, sku: str, requested_number: str | None
+) -> dict[str, object]:
+    """Resolve numbered groups and their waiting runs before reading credentials."""
+
+    result = find_prepared_reference_group_runs(
+        root / "01_素材库",
+        root / "04_历史版本",
+        sku,
+        requested_number=requested_number,
+    )
+    if not result.get("legacy"):
+        return result
+
+    # Keep the pre-existing flat-SKU layout working without weakening the
+    # numbered-group isolation rule.  This local lookup performs no network IO.
+    try:
+        workflow = _make_workflow(root)
+        run_dir = workflow._find_unique_waiting_run(sku)
+        run = workflow._load_run(run_dir)
+    except Exception:
+        result["missing_preparation"] = [sku]
+        return result
+    prompt_sha = getattr(run, "prompt_sha256", None)
+    if not isinstance(prompt_sha, str) or not _PROMPT_SHA.fullmatch(prompt_sha):
+        result["missing_preparation"] = [sku]
+        return result
+    result.update(
+        {
+            "ready": True,
+            "candidates": [
+                {
+                    "number": None,
+                    "name": sku,
+                    "path": str((root / "01_素材库" / sku).resolve()),
+                    "group_id": "legacy",
+                    "manifest": None,
+                    "version": run_dir.name,
+                    "run_dir": str(run_dir),
+                    "prompt_sha": prompt_sha,
+                }
+            ],
+            "missing_preparation": [],
+            "legacy": True,
+        }
+    )
+    return result
+
+
+def _stop_batch_submission(
+    preflight: dict[str, object], candidate: Mapping[str, object]
+) -> None:
+    preflight["ok"] = False
+    preflight["stopped_at"] = {
+        key: candidate[key]
+        for key in ("number", "name", "group_id", "version")
+    }
+    preflight["stop_reason"] = _BATCH_STOPPED_ERROR
+    raise _BatchSubmissionStopped(preflight)
+
+
+def _batch_candidate_context(
+    preflight: Mapping[str, object], candidate: Mapping[str, object]
+) -> tuple[str, tuple[str, ...]]:
+    number = candidate.get("number")
+    group_id = candidate.get("group_id")
+    if (
+        not isinstance(number, int)
+        or isinstance(number, bool)
+        or number < 1
+        or not isinstance(group_id, str)
+        or not re.fullmatch(r"group-\d{4,}", group_id)
+    ):
+        raise WorkflowError("批量参考组顺序或身份无效")
+
+    raw_order = preflight.get("group_order")
+    if not isinstance(raw_order, list) or not raw_order:
+        raw_order = preflight.get("candidates")
+    if not isinstance(raw_order, list):
+        raise WorkflowError("批量参考组顺序缺失")
+    mapped: dict[int, str] = {}
+    for item in raw_order:
+        if not isinstance(item, Mapping):
+            raise WorkflowError("批量参考组顺序结构无效")
+        item_number = item.get("number")
+        item_group = item.get("group_id")
+        if (
+            not isinstance(item_number, int)
+            or isinstance(item_number, bool)
+            or item_number < 1
+            or not isinstance(item_group, str)
+            or not re.fullmatch(r"group-\d{4,}", item_group)
+            or item_number in mapped
+        ):
+            raise WorkflowError("批量参考组顺序结构无效")
+        mapped[item_number] = item_group
+    if mapped.get(number) != group_id:
+        raise WorkflowError("当前参考组与批次顺序记录不匹配")
+
+    raw_numbers = preflight.get("group_numbers")
+    if isinstance(raw_numbers, list) and raw_numbers:
+        if any(
+            not isinstance(item, int) or isinstance(item, bool) or item < 1
+            for item in raw_numbers
+        ):
+            raise WorkflowError("全部参考组编号记录无效")
+        lower_numbers = sorted({item for item in raw_numbers if item < number})
+    else:
+        lower_numbers = sorted(item for item in mapped if item < number)
+    if any(item not in mapped for item in lower_numbers):
+        raise WorkflowError("前序参考组身份记录缺失，禁止跳组提交")
+    return group_id, tuple(mapped[item] for item in lower_numbers)
+
+
+def _record_preflight_failure(
+    preflight: dict[str, object], candidate: Mapping[str, object]
+) -> dict[str, object]:
+    preflight["ok"] = False
+    preflight["ready"] = False
+    preflight["preflight_failed_at"] = {
+        key: candidate[key]
+        for key in ("number", "name", "group_id", "version")
+    }
+    preflight["preflight_error"] = "本地深度预检失败；未读取凭据、未上传、未提交任务"
+    return preflight
+
+
 def _dispatch(
     args: argparse.Namespace,
     *,
@@ -475,6 +713,44 @@ def _dispatch(
 ) -> dict[str, object]:
     root = _project_root() if root is None else root
     command = args.command
+
+    provider_config = load_provider_config(root)
+    if command == "provider-status":
+        return provider_config.status()
+    if provider_config.provider == "aimaxhug":
+        # Paid transport gaps are reported before selecting a client/credential.
+        if command in {"generate", "batch-generate"}:
+            if args.confirm_paid_request is not True:
+                raise _CliFailure(_PAID_CONFIRMATION_ERROR)
+            require_generation_contract()
+        if command == "check-connection":
+            raise ProviderContractError(CONNECTION_UNDOCUMENTED)
+        if command == "register-external-task":
+            raise ProviderContractError(EXTERNAL_TASK_BLOCKED)
+        if command in {"credential-status", "credential-set"}:
+            from .seedance_credentials import SeedanceCredentialStore
+            store = SeedanceCredentialStore()
+            if command == "credential-set":
+                store.set_interactive()
+                return {"ok": True, "message": "凭据设置完成"}
+            status = store.status()
+            if set(status) != {"api-key"} or status["api-key"] not in {"PRESENT", "ABSENT"}:
+                raise _CliFailure("无法安全读取可灵凭据状态")
+            return status
+        if command == "resolve-creation-unknown":
+            workflow = _make_workflow(root, processing_log=processing_log)
+            record = workflow.resolve_creation_unknown(
+                args.sku,
+                args.version,
+                confirmed_no_task_no_charge=args.confirm_no_task_no_charge,
+            )
+            return _run_record_result(record)
+        if command == "resume":
+            workflow = _make_workflow(root, online=True, processing_log=processing_log)
+            resume_batch = getattr(workflow, "resume_batch", None)
+            if callable(resume_batch):
+                return resume_batch(args.sku)
+            return _run_record_result(workflow.resume(args.sku))
 
     if command == "init":
         return {"ok": True, "directories": [str(path) for path in _initialize_directories(root)]}
@@ -526,6 +802,11 @@ def _dispatch(
             ]
         return {"ok": True, "sku": args.sku, "classifications": serialized}
 
+    if command == "select-reference-groups":
+        return select_numbered_reference_groups(
+            root / "01_素材库", args.sku, requested_number=args.number
+        )
+
     if command == "import-and-prepare":
         workflow = _make_workflow(root, processing_log=processing_log)
         try:
@@ -550,6 +831,15 @@ def _dispatch(
             raise
         except Exception as error:
             raise _CliFailure("素材导入或离线分析失败；素材已保留，请检查任务记录") from error
+
+    if command == "reprepare-reference-group":
+        workflow = _make_workflow(root, processing_log=processing_log)
+        try:
+            return prepare_existing_reference_group(args.manifest, args.sku, workflow)
+        except FolderImportError:
+            raise
+        except Exception as error:
+            raise _CliFailure("参考组重新分析失败；原素材与历史版本已保留") from error
 
     if command == "register-external-task":
         if args.confirm_paid_request is not True:
@@ -659,18 +949,141 @@ def _dispatch(
             raise _CliFailure("开始生成必须提供 --confirm-paid-request")
         if not isinstance(args.prompt_sha, str) or not _PROMPT_SHA.fullmatch(args.prompt_sha):
             raise _CliFailure("提示词 SHA 必须是 64 位十六进制字符串")
-        store = _make_credential_store()
-        client = _make_client(store)
-        try:
-            workflow = _make_workflow(root, store, client, online=True, processing_log=processing_log)
+        with _generation_workflow(root, provider_config, processing_log) as workflow:
             record = workflow.generate(args.sku, args.prompt_sha.lower(), paid_confirmation=True)
             return _run_record_result(record)
-        finally:
-            _close_client(client)
+
+    if command == "batch-generate":
+        if args.confirm_paid_request is not True:
+            raise _CliFailure("开始生成必须提供 --confirm-paid-request")
+        preflight = _preflight_generation(root, args.sku, args.number)
+        preflight["submitted"] = []
+        if not preflight.get("ready"):
+            return preflight
+        candidates = preflight.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            raise _CliFailure("没有可提交的待确认参考组任务")
+        with _generation_workflow(root, provider_config, processing_log) as workflow:
+            contexts: list[tuple[str, tuple[str, ...]]] = []
+            if provider_config.provider == "aimaxhug":
+                deep_preflight = getattr(workflow, "preflight_generate", None)
+                if not callable(deep_preflight):
+                    raise _CliFailure("Seedance 本地深度预检不可用")
+                for candidate in candidates:
+                    if not isinstance(candidate, Mapping):
+                        raise _CliFailure("批量参考组任务结构无效")
+                    try:
+                        group_id, predecessors = _batch_candidate_context(
+                            preflight, candidate
+                        )
+                        deep_preflight(
+                            args.sku,
+                            str(candidate["prompt_sha"]).lower(),
+                            version=str(candidate["version"]),
+                            batch_group_id=group_id,
+                            predecessor_group_ids=predecessors,
+                        )
+                    except WorkflowError:
+                        return _record_preflight_failure(preflight, candidate)
+                    contexts.append((group_id, predecessors))
+            else:
+                contexts = [("", ()) for _ in candidates]
+
+            for candidate, (group_id, predecessors) in zip(
+                candidates, contexts, strict=True
+            ):
+                if not isinstance(candidate, Mapping):
+                    raise _CliFailure("批量参考组任务结构无效")
+                options: dict[str, object] = {"version": str(candidate["version"])}
+                if provider_config.provider == "aimaxhug":
+                    options["submit_only"] = True
+                    options["batch_group_id"] = group_id
+                    options["predecessor_group_ids"] = predecessors
+                try:
+                    record = workflow.generate(
+                        args.sku,
+                        str(candidate["prompt_sha"]).lower(),
+                        paid_confirmation=True,
+                        **options,
+                    )
+                except WorkflowError:
+                    _stop_batch_submission(preflight, candidate)
+                task_id = getattr(record, "video_task_id", None)
+                if (
+                    provider_config.provider == "aimaxhug"
+                    and (
+                        not isinstance(task_id, str)
+                        or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}", task_id)
+                    )
+                ):
+                    _stop_batch_submission(preflight, candidate)
+                preflight["submitted"].append(
+                    {
+                        "number": candidate["number"],
+                        "name": candidate["name"],
+                        "group_id": candidate["group_id"],
+                        "version": candidate["version"],
+                        "run_dir": str(getattr(record, "run_dir", candidate["run_dir"])),
+                        "status": getattr(getattr(record, "status", None), "value", None),
+                        "task_id": task_id,
+                    }
+                )
+            preflight["mode"] = "batch" if not preflight.get("legacy") else "legacy"
+            preflight["ok"] = True
+            return preflight
+    if command == "refresh-prompt":
+        workflow = _make_workflow(root, processing_log=processing_log)
+        return workflow.refresh_prompt_version(sku=args.sku, version=args.version)
+
+    if command == "audio-gate":
+        workflow = _make_workflow(root, processing_log=processing_log)
+        return workflow.check_audio_gate(
+            sku=args.sku,
+            version=args.version,
+            path=args.video_path,
+            ffmpeg=args.ffmpeg,
+        )
+
+    if command == "connector-prompt":
+        run_dir = root / "04_历史版本" / args.sku / ".workflow" / args.version
+        prompt_path = run_dir / "可灵MCP提交提示词.txt"
+        try:
+            markdown = prompt_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            raise _CliFailure("找不到已审核的提交提示词") from None
+        try:
+            text = build_connector_prompt(markdown, args.element_id)
+        except PromptError as exc:
+            raise _CliFailure(str(exc)) from None
+        target = run_dir / "可灵MCP提交提示词-连接器精简版.txt"
+        target.write_text(text, encoding="utf-8", newline="\n")
+        return {
+            "ok": True,
+            "sku": args.sku,
+            "version": args.version,
+            "element_id": args.element_id,
+            "prompt_chars": len(text),
+            "prompt_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "file": target.name,
+        }
+
+    if command == "record-review":
+        try:
+            review = json.loads(args.record.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            raise _CliUsageError("复审记录文件无法读取或 JSON 格式无效") from None
+        if not isinstance(review, Mapping):
+            raise _CliUsageError("复审记录必须是 JSON 对象")
+        workflow = _make_workflow(root, processing_log=processing_log)
+        return workflow.record_ai_review(sku=args.sku, version=args.version, review=review)
 
     if command == "approve":
         workflow = _make_workflow(root, processing_log=processing_log)
         return workflow.approve(args.sku, args.version)
+
+    if command == "reject":
+        workflow = _make_workflow(root, processing_log=processing_log)
+        return workflow.reject(args.sku, args.version, args.reason)
 
     if command == "resume":
         store = _make_credential_store()
@@ -786,9 +1199,10 @@ def _load_prompt_inputs(
             not isinstance(index, int)
             or isinstance(index, bool)
             or index < 1
-            or not isinstance(duration, int)
+            or not isinstance(duration, (int, float))
             or isinstance(duration, bool)
-            or duration < 1
+            or not math.isfinite(float(duration))
+            or duration <= 0
             or not isinstance(prompt, str)
             or not prompt.strip()
         ):

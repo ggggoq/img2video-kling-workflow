@@ -120,6 +120,18 @@ def test_extract_manifest_keeps_source_hash_metadata_and_timestamped_frames(tmp_
     assert decoder.released
 
 
+def test_extract_manifest_accepts_decodable_video_with_arbitrary_suffix(tmp_path):
+    video, _ = make_video(tmp_path / "inputs" / "reference.mkv")
+    video.write_bytes(b"\x1a\x45\xdf\xa3" + b"offline reference video fixture")
+    decoder = FakeDecoder([solid_frame((20, 40, 60)) for _ in range(2)], fps=1.0)
+
+    manifest = extract_analysis_manifest(
+        [video], tmp_path / "run", lambda _: decoder
+    )
+
+    assert manifest.videos[0].status == "success"
+
+
 def test_extract_manifest_samples_histogram_scene_boundaries_and_records_analysis_contract(tmp_path):
     video, _ = make_video(tmp_path / "inputs" / "scene-cut.mov")
     frames = [

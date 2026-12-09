@@ -17,6 +17,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from .media_audio import probe_audio
+
 
 _ALLOWED_SUFFIXES = frozenset({".mp4", ".mov"})
 _SAMPLE_INTERVAL_SECONDS = 0.25
@@ -91,6 +93,8 @@ class VideoMetadata:
     file_size_bytes: int | None = None
     mtime_ns: int | None = None
     aspect_ratio: float | None = None
+    audio_status: str | None = None
+    audio_duration_seconds: float | None = None
     decode_status: str | None = None
     key_frames: list[dict[str, object]] = field(default_factory=list)
     action_timeline: list[dict[str, object]] = field(default_factory=list)
@@ -288,6 +292,12 @@ def _cached_metadata(
     safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", source.stem).strip("_")[:48] or "video"
     sheet_path = output_dir / f"{index:02d}-{safe_stem}-{digest[:12]}.png"
     sheet_bytes = cached_sheet.read_bytes()
+    cached_audio = cached.get("audio_status")
+    cached_audio_duration = cached.get("audio_duration_seconds")
+    if cached_audio not in {"present", "absent", "unknown"}:
+        probed = probe_audio(source)
+        cached_audio = probed.status
+        cached_audio_duration = probed.duration_seconds
     record = VideoMetadata(
         path=source,
         status="success",
@@ -305,6 +315,13 @@ def _cached_metadata(
         file_size_bytes=int(source.stat().st_size),
         mtime_ns=int(source.stat().st_mtime_ns),
         aspect_ratio=float(cached["aspect_ratio"]),
+        audio_status=str(cached_audio),
+        audio_duration_seconds=(
+            float(cached_audio_duration)
+            if isinstance(cached_audio_duration, (int, float))
+            and not isinstance(cached_audio_duration, bool)
+            else None
+        ),
         decode_status=str(cached["decode_status"]),
         key_frames=list(cached["key_frames"]),
         action_timeline=list(cached["action_timeline"]),
@@ -330,6 +347,32 @@ def _cache_store(cache: object | None, record: VideoMetadata) -> None:
         return
 
 
+def _looks_like_video_container(path: Path) -> bool:
+    """Cheap signature guard for unknown extensions before decoder creation."""
+
+    try:
+        header = path.read_bytes()[:4096]
+    except OSError:
+        return False
+    if len(header) < 4:
+        return False
+    if header.startswith((
+        b"RIFF",                 # AVI / WebP containers
+        b"\x1a\x45\xdf\xa3",    # Matroska / WebM (EBML)
+        b"OggS",                 # Ogg / OGV
+        b"FLV",                  # Flash Video
+        b"fLaC",                 # FLAC-in-container edge case
+        b"\x06\x0e\x2b\x34",    # MXF
+        b"\x00\x00\x01\xba",    # MPEG program stream / VOB
+    )):
+        return True
+    if b"ftyp" in header[:64] or header.startswith(b"\x30\x26\xb2\x75\x8e\x66\xcf\x11"):
+        return True
+    if header[0] == 0x47 and len(header) >= 188 and header[187] == 0x47:
+        return True
+    return False
+
+
 def _analyze_video(
     path: Path,
     index: int,
@@ -349,9 +392,9 @@ def _analyze_video(
 
     decoder = None
     try:
-        if path.suffix.lower() not in _ALLOWED_SUFFIXES:
+        if path.suffix.lower() not in _ALLOWED_SUFFIXES and not _looks_like_video_container(snapshot_path):
             raise VideoAnalysisError(
-                f"参考视频格式无效，仅支持 MP4、MOV：{path}", sha256=source_hash
+                f"参考视频内容无法识别或解码：{path}", sha256=source_hash
             )
         if snapshot_path.stat().st_size == 0:
             raise VideoAnalysisError(f"参考视频为空文件：{path}", sha256=source_hash)
@@ -370,6 +413,7 @@ def _analyze_video(
         sheet = _make_contact_sheet(samples)
         safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", path.stem).strip("_")[:48] or "video"
         sheet_path = output_dir / f"{index:02d}-{safe_stem}-{source_hash[:12]}.png"
+        audio = probe_audio(snapshot_path)
         record = VideoMetadata(
             path=path,
             status="success",
@@ -386,6 +430,8 @@ def _analyze_video(
             file_size_bytes=int(path.stat().st_size),
             mtime_ns=int(path.stat().st_mtime_ns),
             aspect_ratio=width / height,
+            audio_status=audio.status,
+            audio_duration_seconds=audio.duration_seconds,
             decode_status="complete",
             key_frames=[
                 {"timestamp_seconds": round(item[0], 3), "evidence": "contact_sheet_sample"}

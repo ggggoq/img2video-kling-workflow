@@ -1,0 +1,15 @@
+{
+  "sku": "YF96453350",
+  "group": 1,
+  "version": "v001",
+  "state": "owner_accepted",
+  "owner": "汪涛",
+  "owner_message": "Sentinel_40e2445babdc8191a3837636fbdbb56f",
+  "owner_at_utc": "2026-11-17T03:32:59.456093+00:00",
+  "basis": "业主消息及附件红框明确验收该组；独立检查历史留档",
+  "prior_review": "02_待审核\\MiniMax\\YF96453350\\20261117\\_记录\\技术收口\\YF96453350_G1_v001_独立视觉复审标记回执.json",
+  "prior_playback": "02_待审核\\MiniMax\\YF96453350\\20261117\\00_直接看成片\\YF96453350_G1_v001_未通过-待复审_同组原音.mp4",
+  "accepted_playback": "02_待审核\\MiniMax\\YF96453350\\20261117\\00_直接看成片\\YF96453350_G1_v001_已验收-汪涛_同组原音.mp4",
+  "sha256": "3d28f811af7ffe86422dd35242816f9a4ed92a3484800f8e0527aac7cf621b28",
+  "recorded_at_utc": "2026-11-17T03:34:33.5626016+00:00"
+}

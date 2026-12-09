@@ -7,6 +7,7 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
+from decimal import Decimal
 from pathlib import Path
 
 from PIL import Image
@@ -17,13 +18,47 @@ from .video_analysis import SEMANTIC_FIELDS
 
 
 GARMENT_PROTECTION_SUFFIX = (
+    "服装以元素为准，忽略参考视频里那个人穿的衣服："
+    "款式、版型、长度、颜色、面料纹理、印花、纽扣、拉链、口袋及其他可见装饰不变；"
+    "全片人物与服装唯一且不变；"
+    "转身或任何姿态变化只能由同一身体连续旋转完成，依次经过正面→侧面→背面，"
+    "不得切镜、不得重置人物、不得换装；"
+    "每帧侧面与背面结构必须与该侧参考图一致；"
+    "不新增外套、配饰、文字、商标或参考图中不存在的结构。"
+)
+# Legacy tail kept only so an older saved prompt can be rebuilt through the
+# current contract instead of being hand-edited.
+LEGACY_GARMENT_PROTECTION_SUFFIX = (
     "服装保持与参考元素一致：款式、版型、长度、颜色、面料纹理、印花、纽扣、拉链、口袋及其他可见装饰不变；"
     "不新增外套、配饰、文字、商标或参考图中不存在的结构。"
 )
+ELEMENT_PRIORITY_MARKERS = ("以元素为准", "忽略参考视频里那个人穿的衣服")
+TURN_CONTINUITY_RULE = (
+    "转身必须由同一身体连续旋转完成，依次经过正面→侧面→背面，"
+    "不得在转身瞬间替换人物、重置画面或换装"
+)
 OBJECT_CONTINUITY_SUFFIX = (
     "物品连续性以主参考图和输出首帧为准：任一基准中未出现或无法确认的包、饰品、配件、手持道具及其他物品，"
-    "全程不得新增、凭空出现、消失后重现；动作参考中的冲突物品一律忽略，只保留不依赖该物品的动作；"
+    "全程不得新增、凭空出现、消失后重现；"
+    "动作参考中的包、手提袋、提绳一律忽略，人物双手保持空手；"
+    "插兜硬规则：动作参考中有插兜而主参考图无口袋或无法确认口袋时，禁止插兜，"
+    "双手自然垂放或可见摆动，手不得插入衣物或与衣物穿插；"
+    "全身穿着（含鞋袜配饰）须与场景参考图一致，禁止混合不同单品特征；冲突时以服装描述为准；"
+    "动作参考中的其他冲突物品同样忽略，只保留不依赖该物品的动作；"
     "无法保证从首帧到结尾稳定一致时，宁可全程不出现。"
+)
+MUSIC_ONLY_AUDIO_RULE = (
+    "参考视频没有音轨时，改为生成无歌词、无对白、无环境音，仅生成纯音乐；"
+    "纯音乐必须是欢快明亮、轻快活泼的儿童向背景音乐，使用明亮大调、跳跃而稳定的中快节奏、"
+    "钢琴/木琴/尤克里里一类清亮音色；禁止低沉、缓慢、忧伤、悲凉、史诗或悬疑的曲风，"
+    "禁止小调慢板与沉重低音铺底；音乐必须贯穿全片，时长与成片视频时长完全一致。"
+)
+JUMP_ACTION_POLICY = (
+    "跳跃动作默认删除；优先使用同组参考视频后 5 秒内的其他有效动作替代；"
+    "只有后 5 秒没有可用替代动作时才保留，并把跳跃放在成片结尾。"
+)
+PORTRAIT_OUTPUT_RULE = (
+    "仅允许竖版，画面高度必须大于宽度，固定 9:16；禁止生成横版；不得跟随横版动作参考改变输出方向。"
 )
 _FIXED_PROMPT_TAIL = GARMENT_PROTECTION_SUFFIX + OBJECT_CONTINUITY_SUFFIX
 _VIDEO_MANIFEST_KEYS = frozenset(
@@ -49,6 +84,8 @@ _VIDEO_ROW_KEYS = frozenset(
         "file_size_bytes",
         "mtime_ns",
         "aspect_ratio",
+        "audio_status",
+        "audio_duration_seconds",
         "decode_status",
         "key_frames",
         "action_timeline",
@@ -121,10 +158,6 @@ def validate_shots(shots: Sequence[ShotPlan], duration: int | float) -> None:
         or duration <= 0
     ):
         raise PromptError("请求总时长必须是正数秒")
-    if not float(duration).is_integer():
-        raise PromptError(
-            f"{duration:g} 秒无法由可灵整数秒时长精确表达；禁止取整、压缩、加速或减速"
-        )
     for expected_index, shot in enumerate(shots, start=1):
         if not isinstance(shot, ShotPlan):
             raise PromptError("分镜结构无效")
@@ -141,13 +174,9 @@ def validate_shots(shots: Sequence[ShotPlan], duration: int | float) -> None:
             or shot.duration <= 0
         ):
             raise PromptError("每段分镜至少 1 秒")
-        if not float(shot.duration).is_integer():
-            raise PromptError(
-                f"{shot.duration:g} 秒无法由可灵整数秒时长精确表达；禁止取整、压缩、加速或减速"
-            )
-    total = sum(shot.duration for shot in shots)
-    if total != duration:
-        raise PromptError(f"分镜总时长必须等于 {duration} 秒")
+    total = sum((_seconds_decimal(shot.duration) for shot in shots), Decimal(0))
+    if total != _seconds_decimal(duration):
+        raise PromptError(f"分镜总时长必须等于 {_format_seconds(duration)} 秒")
     for shot in shots:
         if not isinstance(shot.prompt, str):
             raise PromptError("单段提示词必须是文本")
@@ -157,6 +186,9 @@ def validate_shots(shots: Sequence[ShotPlan], duration: int | float) -> None:
             raise PromptError("每段提示词必须包含 <<<element_1>>> 服装参考占位符")
         if GARMENT_PROTECTION_SUFFIX not in shot.prompt:
             raise PromptError("每段提示词必须包含固定服装保护约束")
+        for marker in ELEMENT_PRIORITY_MARKERS:
+            if marker not in shot.prompt:
+                raise PromptError(f"每段提示词必须写明元素优先约束：{marker}")
         if OBJECT_CONTINUITY_SUFFIX not in shot.prompt:
             raise PromptError("每段提示词必须包含固定物品连续性约束")
         if (
@@ -166,6 +198,27 @@ def validate_shots(shots: Sequence[ShotPlan], duration: int | float) -> None:
         ):
             raise PromptError("两条固定保护约束必须各出现一次，并按服装保护、物品连续性的顺序位于提示词末尾")
         _validate_object_actions(shot.prompt)
+
+
+def refresh_fixed_tail(prompt: str) -> str:
+    """Rebuild one saved shot prompt against the current fixed-tail contract.
+
+    Regenerating a prompt must stay a pipeline operation: the authored action
+    text is preserved verbatim, only the fixed protection tail is refreshed.
+    """
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise PromptError("分镜提示词必须是非空文本")
+    body = prompt
+    for suffix in (
+        GARMENT_PROTECTION_SUFFIX,
+        LEGACY_GARMENT_PROTECTION_SUFFIX,
+        OBJECT_CONTINUITY_SUFFIX,
+    ):
+        body = body.replace(suffix, "")
+    body = body.strip()
+    if "<<<element_1>>>" not in body:
+        raise PromptError("分镜提示词缺少 <<<element_1>>> 服装参考占位符，无法按当前约束重建")
+    return f"{body}{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}"
 
 
 def _validate_object_actions(prompt: str) -> None:
@@ -212,23 +265,59 @@ def _shot_total_duration(shots: Sequence[ShotPlan]) -> int | float:
         raise PromptError("分镜结构无效")
     if any(not isinstance(shot, ShotPlan) for shot in shots):
         raise PromptError("分镜结构无效")
-    total = sum(shot.duration for shot in shots)
-    return int(total) if isinstance(total, float) and total.is_integer() else total
+    total = sum((_seconds_decimal(shot.duration) for shot in shots), Decimal(0))
+    if total == total.to_integral_value():
+        return int(total)
+    return float(total)
+
+
+def _seconds_decimal(value: int | float) -> Decimal:
+    """Sum user-entered decimal seconds without binary-float artifacts."""
+    return Decimal(str(value))
+
+
+def _format_seconds(value: int | float) -> str:
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    # repr() preserves the shortest round-trippable decimal instead of
+    # rounding a measured fractional duration for display or review.
+    return repr(value)
+
+
+def validate_api_duration_contract(shots: Sequence[ShotPlan]) -> int:
+    """Fail closed if the current REST API cannot represent planned seconds exactly."""
+    duration = _shot_total_duration(shots)
+    validate_shots(shots, duration)
+    if not float(duration).is_integer() or any(
+        not float(shot.duration).is_integer() for shot in shots
+    ):
+        raise PromptError(
+            f"当前可灵 API duration 合同仅能精确表达整数秒；请求总时长 {_format_seconds(duration)} 秒，"
+            "分镜未提交。请使用支持精确小数时长的接口合同后再启用付费提交"
+        )
+    return int(duration)
 
 
 def render_prompt_markdown(
     shots: Sequence[ShotPlan],
-    duration: int | None = None,
+    duration: int | float | None = None,
     *,
     sku: str | None = None,
     analysis: str | Mapping[str, object] | None = None,
     source_dimensions: tuple[int, int] | None = None,
     reference_duration_seconds: float | None = None,
     modification_feedback: str | None = None,
+    audio_policy: str = "preserve_original",
+    scene_image_manifest: Mapping[str, object] | None = None,
+    reference_mapping: Mapping[str, object] | None = None,
 ) -> str:
     requested_duration = _shot_total_duration(shots) if duration is None else duration
     validate_shots(shots, requested_duration)
     _reject_failed_video_analysis(analysis)
+    if audio_policy not in {"preserve_original", "generate_music"}:
+        raise PromptError("音频策略无效")
     if _is_continuous_reference(analysis) and len(shots) != 1:
         raise PromptError("参考视频是单一连续镜头，不得拆分为多段分镜")
     if modification_feedback is not None and (
@@ -247,11 +336,89 @@ def render_prompt_markdown(
         if not 1 / 2.5 <= source_ratio <= 2.5:
             raise PromptError("可灵模型不支持主参考图原始比例，已阻止提交")
         aspect_line = (
-            f"- 画幅：{source_width}×{source_height}（原始比例 {source_ratio:.4f}:1，"
-            "严格沿用主参考图比例）"
+            f"- 画幅：{source_width}×{source_height}（参考图比例 {source_ratio:.4f}:1 仅作构图参考）；"
+            f"{PORTRAIT_OUTPUT_RULE}"
         )
     else:
-        aspect_line = "- 画幅：严格沿用款号主参考图的原始比例（不补边、不裁切、不强制 9:16）"
+        aspect_line = f"- 画幅：{PORTRAIT_OUTPUT_RULE}"
+    scene_lines: list[str] = []
+    if scene_image_manifest is not None:
+        scene_images = scene_image_manifest.get("images")
+        if not isinstance(scene_images, Sequence) or isinstance(scene_images, (str, bytes)) or not scene_images:
+            raise PromptError("场景参考图清单为空或结构无效")
+        parsed_scene_rows: list[tuple[str, int, int, int, int, str]] = []
+        scene_ratios: set[tuple[int, int]] = set()
+        for row in scene_images:
+            if not isinstance(row, Mapping):
+                raise PromptError("场景参考图清单行结构无效")
+            name, width, height = row.get("filename"), row.get("width"), row.get("height")
+            ratio = row.get("ratio")
+            if (
+                not isinstance(name, str) or not name or Path(name).name != name
+                or not isinstance(width, int) or isinstance(width, bool) or width <= 0
+                or not isinstance(height, int) or isinstance(height, bool) or height <= 0
+                or not isinstance(ratio, Mapping)
+            ):
+                raise PromptError("场景参考图尺寸或比例字段无效")
+            numerator, denominator = ratio.get("numerator"), ratio.get("denominator")
+            divisor = math.gcd(width, height)
+            if (
+                not isinstance(numerator, int) or isinstance(numerator, bool)
+                or not isinstance(denominator, int) or isinstance(denominator, bool)
+                or numerator <= 0 or denominator <= 0
+                or (numerator, denominator) != (width // divisor, height // divisor)
+            ):
+                raise PromptError("场景参考图精确比例字段无效")
+            direction = row.get("direction")
+            if direction != "portrait" or height <= width:
+                raise PromptError("场景参考图为横版或方形，与仅竖版输出要求冲突")
+            scene_ratios.add((numerator, denominator))
+            parsed_scene_rows.append((name, width, height, numerator, denominator, direction))
+        if len(scene_ratios) != 1:
+            raise PromptError("场景参考图比例冲突，必须在分析阶段暂停")
+        scene_numerator, scene_denominator = next(iter(scene_ratios))
+        scene_lines = [
+            "## 场景参考图证据",
+            "",
+            f"场景参考图共 {len(parsed_scene_rows)} 张，精确比例均为 {scene_numerator}:{scene_denominator}。",
+        ]
+        scene_lines.extend(
+            f"- {name}：{width}×{height}，精确比例 {numerator}:{denominator}，{direction}。"
+            for name, width, height, numerator, denominator, direction in parsed_scene_rows
+        )
+        scene_lines.extend(
+            [
+                "- 这些场景图决定背景与构图参考范围；成片仅竖版，高度大于宽度；不强求与场景图精确同一比例。",
+                "- 场景参考图只约束背景和构图，同时覆盖人物服装身份：背景、环境、陈设、光线方向一律以场景参考图为准，严禁采用动作参考视频里的场景、室内外关系或陈设物；画面中人物的穿着就是该款服装的穿着状态依据，款式、版型、长度、颜色、面料纹理与配饰以此为准，不得替换成其他服装；模特全身穿着（上衣、下装、鞋、袜、帽与配饰）必须与场景参考图完全一致，禁止把不同单品的特征混合成杂交款式；仅当场景参考图中人物穿着与本款服装描述明确冲突时（如借拍场景中人物穿着其他款服装），才以本款服装描述为准；服装结构细节以服装正反面与面料图为补充；动作时间轴与机位运动仍依据动作参考视频。",
+                "",
+            ]
+        )
+    reference_lines: list[str] = []
+    if reference_mapping is not None:
+        if not isinstance(reference_mapping, Mapping):
+            raise PromptError("引用映射必须是结构化角色映射")
+        for role, names in reference_mapping.items():
+            if (
+                not isinstance(role, str)
+                or not role.strip()
+                or not isinstance(names, Sequence)
+                or isinstance(names, (str, bytes))
+                or not names
+                or any(
+                    not isinstance(name, str)
+                    or not name.strip()
+                    or Path(name).name != name
+                    or name in {".", ".."}
+                    for name in names
+                )
+            ):
+                raise PromptError("引用映射包含无效角色或文件名")
+            label = (
+                f"<<<element_1>>> ← {role}"
+                if role == "主参考图"
+                else role
+            )
+            reference_lines.append(f"- {label}：{'、'.join(names)}")
     lines = [
         "# 可灵图生视频提示词（等待确认）",
         "",
@@ -260,14 +427,23 @@ def render_prompt_markdown(
         "- 模式：pro",
         "- 速度策略：standard（本地固定策略；接口不提供速度字段时不向接口发送该策略字段）",
         aspect_line,
-        "- 原生音频：关闭",
+        (
+            "- 音频策略：参考视频有音轨时必须保留原音；下载后无音轨即失败。"
+            if audio_policy == "preserve_original"
+            else f"- 音频策略：{MUSIC_ONLY_AUDIO_RULE}下载后无音轨或时长不一致即失败。"
+        ),
+        "- 原生音频：关闭" if audio_policy == "preserve_original" else "- 原生音频：开启（仅无参考音轨时使用）",
+        "- 元素优先最高优先级：服装以元素为准，忽略参考视频里那个人穿的衣服；参考视频只提供动作、步态、节奏与镜头。",
         f"- 物品连续性最高优先级：{OBJECT_CONTINUITY_SUFFIX}",
         "- 物品动作审核：未写基准确认标记时按不存在处理；只有 `<<<object_baseline:物品类别|主参考图与输出首帧均确认存在>>>` 明确确认的同一物品才可参与动作。",
-        f"- 总时长：{requested_duration} 秒",
-        "",
-        "## 参考动作与镜头分析",
+        f"- 总时长：{_format_seconds(requested_duration)} 秒",
         "",
     ]
+    if scene_lines:
+        lines.extend(scene_lines)
+    if reference_lines:
+        lines.extend(["## 参考素材映射", "", *reference_lines, ""])
+    lines.extend(["## 参考动作与镜头分析", ""])
     if analysis is None:
         lines.append("未提供参考视频分析内容；请根据每 0.25 秒联系表证据填写完整动作时间轴。")
     elif isinstance(analysis, str):
@@ -291,18 +467,21 @@ def render_prompt_markdown(
         ):
             raise PromptError("参考视频时长记录无效")
         reference_duration = float(reference_duration_seconds)
-        if not math.isclose(reference_duration, float(requested_duration), rel_tol=0, abs_tol=1e-9):
+        if _seconds_decimal(reference_duration) != _seconds_decimal(requested_duration):
             raise PromptError(
-                f"参考动作时长 {reference_duration:g} 秒与分镜总时长 {requested_duration:g} 秒必须完全相等；"
+                f"参考动作时长 {_format_seconds(reference_duration)} 秒与分镜总时长 {_format_seconds(requested_duration)} 秒必须完全相等；"
                 "参考动作时长是唯一时长来源，不得压缩、加速或减速，不得截断或补帧"
             )
         lines.append(
-            f"- 参考时长：{reference_duration:g} 秒；动作按原速呈现，不得加速、减速、截断、补帧或删减。"
+            f"- 参考时长：{_format_seconds(reference_duration)} 秒；非跳跃动作按原速呈现，"
+            "不得加速、减速、截断或补帧；跳跃动作按下条专用规则处理。"
         )
     else:
         lines.append(
-            "- 依据每 0.25 秒证据逐项复刻完整动作时间轴并保持原速；无法确认的动作标为未知，全部可见动作按原顺序保留，不得删减。"
+            "- 依据每 0.25 秒证据逐项复刻完整动作时间轴并保持原速；无法确认的动作标为未知，"
+            "全部非跳跃动作按原顺序保留，不得删减；跳跃动作按下条专用规则处理。"
         )
+    lines.append(f"- 跳跃动作规则：{JUMP_ACTION_POLICY}")
     if _is_continuous_reference(analysis):
         lines.append("- 镜头连续性：参考为单一连续镜头，使用一个连续镜头呈现，不得增加真实切镜。")
     else:
@@ -328,7 +507,7 @@ def render_prompt_markdown(
     for shot in shots:
         lines.extend(
             [
-                f"### 分镜 {shot.index}（{shot.duration:g} 秒）",
+                f"### 分镜 {shot.index}（{_format_seconds(shot.duration)} 秒）",
                 "",
                 shot.prompt,
                 "",
@@ -338,7 +517,9 @@ def render_prompt_markdown(
         [
             "## 全局画面约束",
             "",
-            "- 画面沿用主参考图原始宽高比，不补边、不拉伸、不裁切改比例，模特与服装主体完整可见。",
+            f"- 画面方向硬限制：{PORTRAIT_OUTPUT_RULE}不补边、不拉伸、不裁切，模特与服装主体完整可见。",
+            f"- 转身连续性硬约束：{TURN_CONTINUITY_RULE}。",
+            "- 参考视频只提供动作、步态、节奏与镜头；其画面人物的服装、发型细节不得作为任何外观依据。",
             "- 按已确认的分镜展示正面、侧面和背面；镜头平稳，避免遮挡主要卖点。",
             "- 避免肢体畸形、衣服穿模、突然换装、背景跳变及镜头裁切服装。",
             "- 生成结果可能无法保证商标、小字、印花和每个服装细节与实拍完全一致。",
@@ -346,7 +527,11 @@ def render_prompt_markdown(
             "## 提交参数",
             "",
             "- 使用款号服装元素作为角色与服装参考。",
-            "- 关闭原生音频，不额外生成自由文本提示词字段。",
+            (
+                "- 可灵音频参数：关闭原生音频并保留参考视频原音；"
+                if audio_policy == "preserve_original"
+                else f"- 可灵音频参数：开启音频生成；{MUSIC_ONLY_AUDIO_RULE}"
+            ),
             "- 创建任务前必须由用户完整检查并确认本文件。",
             "",
         ]
@@ -508,6 +693,14 @@ def _valid_video_row(video: Mapping[str, object]) -> bool:
         or video.get("decode_status") != "complete"
     ):
         return False
+    audio_status = video.get("audio_status")
+    if audio_status not in {"present", "absent", "unknown"}:
+        return False
+    audio_duration = video.get("audio_duration_seconds")
+    if audio_duration is not None and (
+        not _is_finite_number(audio_duration) or audio_duration <= 0
+    ):
+        return False
     if any(not isinstance(video.get(key), list) for key in ("key_frames", "action_timeline", "shot_table")):
         return False
     if any(
@@ -568,25 +761,23 @@ def build_video_payload(
     modification_feedback: str | None = None,
     full_prompt_markdown: str | None = None,
     confirmed_prompt_sha256: str | None = None,
+    audio_policy: str = "preserve_original",
 ) -> dict[str, object]:
-    duration = _shot_total_duration(shots)
-    validate_shots(shots, duration)
+    duration = validate_api_duration_contract(shots)
+    if audio_policy not in {"preserve_original", "generate_music"}:
+        raise PromptError("音频策略无效")
     if modification_feedback is not None and (
         not isinstance(modification_feedback, str) or not modification_feedback.strip()
     ):
         raise PromptError("修改反馈必须是非空文本")
-    if full_prompt_markdown is None:
-        if confirmed_prompt_sha256 is not None:
-            raise PromptError("缺少与确认 SHA 绑定的完整提示词")
-    else:
-        if not isinstance(full_prompt_markdown, str) or not full_prompt_markdown.strip():
-            raise PromptError("完整已确认提示词必须是非空文本")
-        if (
-            not isinstance(confirmed_prompt_sha256, str)
-            or not re.fullmatch(r"[0-9a-f]{64}", confirmed_prompt_sha256)
-            or prompt_sha256(full_prompt_markdown) != confirmed_prompt_sha256
-        ):
-            raise PromptError("完整提示词与已确认 SHA-256 不一致")
+    if not isinstance(full_prompt_markdown, str) or not full_prompt_markdown.strip():
+        raise PromptError("必须提供完整已审核最终提示词")
+    if (
+        not isinstance(confirmed_prompt_sha256, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", confirmed_prompt_sha256)
+        or prompt_sha256(full_prompt_markdown) != confirmed_prompt_sha256
+    ):
+        raise PromptError("完整提示词与已确认 SHA-256 不一致")
     if not isinstance(element_id, int) or isinstance(element_id, bool) or element_id < 1:
         raise PromptError("element_id 必须是正整数")
     if (
@@ -616,51 +807,27 @@ def build_video_payload(
     ratio = frame_size[0] / frame_size[1]
     if frame_size[0] < 1 or frame_size[1] < 1 or not 1 / 2.5 <= ratio <= 2.5:
         raise PromptError("首帧比例超出可灵支持范围，已在付费提交前阻止")
-    if prepared.frontal.width and prepared.frontal.height:
-        source_ratio = prepared.frontal.width / prepared.frontal.height
-        if abs(ratio - source_ratio) / source_ratio > 0.01:
-            raise PromptError("首帧比例与主参考图不一致，不能静默改变输出画幅")
+    if frame_size[0] >= frame_size[1]:
+        raise PromptError(
+            "首帧必须为竖版（高度大于宽度）；最终提交参数固定为 9:16，禁止提交横版视频"
+        )
     payload: dict[str, object] = {
         "model_name": "kling-v3",
         "image": base64.b64encode(first_frame).decode("ascii"),
         "negative_prompt": "",
         "element_list": [{"element_id": element_id}],
-        "duration": str(duration),
+        "duration": str(int(duration)),
+        "aspect_ratio": "9:16",
         "mode": "pro",
         "local_generation_policy": {"speed": "standard"},
-        "sound": "off",
+        # The legacy image2video endpoint can request native audio, while
+        # original-track retention is supplied by the connected MCP Omni
+        # bridge.  Keep the API request fail-closed for preserve_original.
+        "sound": "on" if audio_policy == "generate_music" else "off",
         "external_task_id": external_task_id,
         "watermark_info": {"enabled": False},
     }
-    def prompt_for(shot: ShotPlan) -> str:
-        prompt = shot.prompt
-        if modification_feedback is None:
-            pass
-        else:
-            prompt = (
-                f"{prompt}\n明确修改反馈：{modification_feedback.strip()}\n"
-                "仅修改反馈明确内容；其余人物、脸部、身材、服装、面料、场景和动作保持不变。"
-            )
-        if full_prompt_markdown is not None:
-            prompt = (
-                f"完整已确认提示词（SHA-256: {confirmed_prompt_sha256}）：\n"
-                f"{full_prompt_markdown}\n\n当前镜头具体动作：\n{prompt}"
-            )
-        return prompt
-
-    if len(shots) == 1:
-        payload.update({"multi_shot": False, "prompt": prompt_for(shots[0])})
-    else:
-        payload.update(
-            {
-                "multi_shot": True,
-                "shot_type": "customize",
-                "multi_prompt": [
-                    {"index": shot.index, "prompt": prompt_for(shot), "duration": str(int(shot.duration))}
-                    for shot in shots
-                ],
-            }
-        )
+    payload.update({"multi_shot": False, "prompt": full_prompt_markdown})
     return payload
 
 

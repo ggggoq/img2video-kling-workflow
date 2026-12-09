@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>图生视频 · 新同事上手手册</title>
+<style>
+  :root{
+    --bg:#F7F7F3; --ink:#111111; --ink2:#555550; --line:#D8D8CF;
+    --accent:#B7DF32; --card:#FFFFFF; --warn:#C8452E;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font-family:"Inter","Helvetica Neue","SF Pro Text","PingFang SC","Microsoft YaHei",sans-serif;
+    font-size:15px; line-height:1.65; -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1080px; margin:0 auto; padding:56px 40px 96px}
+  h1{font-size:44px; line-height:1.1; letter-spacing:-.02em; font-weight:800; margin:0 0 14px}
+  h2{font-size:24px; letter-spacing:-.01em; font-weight:800; margin:64px 0 8px; padding-top:18px; border-top:2px solid var(--ink)}
+  h3{font-size:17px; font-weight:700; margin:26px 0 6px}
+  p{margin:8px 0}
+  .lead{font-size:17px; color:var(--ink2); max-width:760px}
+  .kicker{font-size:12px; letter-spacing:.18em; text-transform:uppercase; color:var(--ink2); margin-bottom:10px}
+  .meta{display:flex; gap:34px; flex-wrap:wrap; margin:26px 0 0; padding:18px 0; border-top:1px solid var(--line); border-bottom:1px solid var(--line)}
+  .meta div{min-width:150px}
+  .meta b{display:block; font-size:22px; font-weight:800; letter-spacing:-.01em}
+  .meta span{font-size:12px; color:var(--ink2); letter-spacing:.06em}
+  code{font-family:"SF Mono",Menlo,Consolas,monospace; font-size:13px; background:#EFEFE8; padding:2px 6px; border-radius:3px}
+  pre{font-family:"SF Mono",Menlo,Consolas,monospace; font-size:13px; line-height:1.7;
+      background:var(--ink); color:#F2F2EA; padding:18px 20px; border-radius:4px; overflow-x:auto; margin:14px 0}
+  pre code{background:none; padding:0; color:inherit; font-size:13px}
+  table{border-collapse:collapse; width:100%; margin:16px 0; font-size:14px}
+  th,td{text-align:left; vertical-align:top; padding:11px 12px; border-bottom:1px solid var(--line)}
+  th{font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:var(--ink2); border-bottom:2px solid var(--ink)}
+  .fig{margin:26px 0 8px; background:var(--card); border:1px solid var(--line); border-radius:6px; padding:22px 22px 14px}
+  .fig figcaption{font-size:12px; color:var(--ink2); margin-top:12px; letter-spacing:.04em}
+  .steps{display:grid; grid-template-columns:repeat(2,1fr); gap:16px; margin:20px 0}
+  .step{background:var(--card); border:1px solid var(--line); border-radius:6px; padding:18px 20px 16px; position:relative}
+  .step .no{display:inline-block; background:var(--accent); color:var(--ink); font-weight:800;
+            font-size:13px; width:26px; height:26px; line-height:26px; text-align:center; border-radius:13px; margin-right:8px}
+  .step .t{font-weight:800; font-size:16px}
+  .step .cmd{display:block; margin:10px 0 8px; font-family:"SF Mono",Menlo,Consolas,monospace;
+             font-size:12px; background:#EFEFE8; border-radius:3px; padding:8px 10px;
+             word-break:normal; overflow-wrap:anywhere; line-height:1.55}
+  .step.wide{grid-column:1/-1}
+  .step dl{margin:8px 0 0; font-size:13.5px}
+  .step dt{color:var(--ink2); font-size:12px; letter-spacing:.06em; margin-top:6px}
+  .step dd{margin:2px 0 0}
+  .chip{display:inline-block; font-size:11.5px; font-weight:700; padding:2px 8px; border-radius:10px;
+        border:1px solid var(--ink); margin-right:6px}
+  .chip.free{background:#fff}
+  .chip.paid{background:var(--accent)}
+  .chip.gate{background:var(--ink); color:#fff; border-color:var(--ink)}
+  .callout{border-left:4px solid var(--accent); background:#fff; padding:14px 18px; margin:18px 0; font-size:14px}
+  .callout.bad{border-left-color:var(--warn)}
+  .callout b{font-weight:800}
+  .tree{font-family:"SF Mono",Menlo,Consolas,monospace; font-size:12.5px; line-height:1.9;
+        background:var(--card); border:1px solid var(--line); border-radius:6px; padding:20px 22px; white-space:pre; overflow-x:auto}
+  .tree i{color:var(--ink2); font-style:normal}
+  .grid2{display:grid; grid-template-columns:1fr 1fr; gap:16px}
+  ul.tight{margin:8px 0; padding-left:20px}
+  ul.tight li{margin:5px 0}
+  .foot{margin-top:70px; padding-top:20px; border-top:1px solid var(--line); font-size:12.5px; color:var(--ink2)}
+  @media print{
+    body{background:#fff} .wrap{padding:20px}
+    h2{page-break-after:avoid} .step,.fig,pre,table{page-break-inside:avoid}
+  }
+  @media (max-width:820px){
+    .wrap{padding:32px 18px 60px} h1{font-size:32px}
+    .steps,.grid2{grid-template-columns:1fr}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="kicker">minimax-sku-video · 技能说明</div>
+  <h1>图生视频：从款号到成片<br>九步走完</h1>
+  <p class="lead">一个款号 = 若干组 10 秒竖屏种草视频。每条片子 24 帧/秒、768×1344、9:16。
+     本文只讲「怎么做、卡在哪、什么时候停」，具体判据在技能的 <code>references/</code> 里。</p>
+
+  <div class="meta">
+    <div><b>9 步</b><span>接一款到交付</span></div>
+    <div><b>US$0.373</b><span>每组一次调用</span></div>
+    <div><b>≈15 分钟</b><span>机跑时间，不含人读素材</span></div>
+    <div><b>4 道闸门</b><span>骨架 / 提示词 / 花钱 / 质检</span></div>
+  </div>
+
+  <h2>一、全景：四个阶段，九步</h2>
+  <p>阶段之间是「产物交接」，不是「人等机器」。文件名固定，下一阶段只认上一阶段的产物。</p>
+
+  <figure class="fig">
+    <svg viewBox="0 0 1040 380" width="100%" role="img" aria-label="四阶段九步流程图">
+      <defs>
+        <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#111"/>
+        </marker>
+      </defs>
+
+      <!-- 阶段 1 -->
+      <g>
+        <rect x="4" y="8" width="238" height="252" rx="6" fill="#FFFFFF" stroke="#111" stroke-width="1.4"/>
+        <rect x="4" y="8" width="238" height="34" rx="6" fill="#111"/>
+        <text x="20" y="30" fill="#F7F7F3" font-size="13" font-weight="700" font-family="Inter,PingFang SC">阶段 1 · 接款</text>
+
+        <rect x="20" y="58" width="206" height="52" rx="4" fill="#F7F7F3" stroke="#D8D8CF"/>
+        <text x="32" y="80" font-size="13" font-weight="700" fill="#111" font-family="Inter,PingFang SC">① new_sku</text>
+        <text x="32" y="98" font-size="11.5" fill="#555550" font-family="Inter,PingFang SC">拷素材 · 探时长 · 扫活动度</text>
+
+        <rect x="20" y="122" width="206" height="52" rx="4" fill="#F7F7F3" stroke="#D8D8CF"/>
+        <text x="32" y="144" font-size="13" font-weight="700" fill="#111" font-family="Inter,PingFang SC">② 填配置</text>
+        <text x="32" y="162" font-size="11.5" fill="#555550" font-family="Inter,PingFang SC">人物 · 服装 · 场景 · 节拍</text>
+
+        <text x="20" y="200" font-size="11.5" fill="#555550" font-family="Inter,PingFang SC">产物：</text>
+        <text x="20" y="218" font-size="10.5" fill="#111" font-family="SF Mono,Menlo,monospace">_check/&lt;款号&gt;/sku.config.json</text>
+
+        <rect x="20" y="232" width="150" height="20" rx="10" fill="#FFFFFF" stroke="#111"/>
+        <text x="30" y="246" font-size="11" fill="#111" font-family="Inter,PingFang SC">款号必须核实</text>
+      </g>
+
+      <!-- 阶段 2 -->
+      <g>
+        <rect x="272" y="8" width="238" height="252" rx="6" fill="#FFFFFF" stroke="#111" stroke-width="1.4"/>
+        <rect x="272" y="8" width="238" height="34" rx="6" fill="#111"/>
+        <text x="288" y="30" fill="#F7F7F3" font-size="13" font-weight="700" font-family="Inter,PingFang SC">阶段 2 · 打包</text>
+
+        <rect x="288" y="52" width="206" height="46" rx="4" fill="#F7F7F3" stroke="#D8D8CF"/>
+        <text x="300" y="72" font-size="13" font-weight="700" fill="#111" font-family="Inter,PingFang SC">③ skeleton</text>
+        <text x="300" y="89" font-size="11.5" fill="#555550" font-family="Inter,PingFang SC">8 格骨架分镜</text>
+
+        <rect x="288" y="108" width="206" height="46" rx="4" fill="#F7F7F3" stroke="#D8D8CF"/>
+        <text x="300" y="128" font-size="13" font-weight="700" fill="#111" font-family="Inter,PingFang SC">④ build_pack</text>
+        <text x="300" y="145" font-size="11.5" fill="#555550" font-family="Inter,PingFang SC">四图 + 4.9 s 切片 + manifest</text>
+
+        <rect x="288" y="164" width="206" height="46" rx="4" fill="#F7F7F3" stroke="#D8D8CF"/>
+        <text x="300" y="184" font-size="13" font-weight="700" fill="#111" font-family="Inter,PingFang SC">⑤ make_prompts</text>
+        <text x="300" y="201" font-size="11.5" fill="#555550" font-family="Inter,PingFang SC">渲染提示词 + 规则检查</text>
+
+        <rect x="288" y="222" width="206" height="30" rx="4" fill="#B7DF32"/>
+        <text x="300" y="242" font-size="11" font-weight="700" fill="#111" font-family="Inter,PingFang SC">闸门：骨架人眼 · 提示词机器</text>
+      </g>
+
+      <!-- 阶段 3 -->
+      <g>
+        <rect x="540" y="8" width="238" height="252" rx="6" fill="#FFFFFF" stroke="#111" stroke-width="1.4"/>
+        <rect x="540" y="8" width="238" height="34" rx="6" fill="#111"/>
+        <text x="556" y="30" fill="#F7F7F3" font-size="13" font-weight="700" font-family="Inter,PingFang SC">阶段 3 · 提交</text>
+
+        <rect x="556" y="58" width="206" height="52" rx="4" fill="#F7F7F3" stroke="#D8D8CF"/>
+        <text x="568" y="80" font-size="13" font-weight="700" fill="#111" font-family="Inter,PingFang SC">⑥ submit --stage a</text>
+        <text x="568" y="98" font-size="11.5" fill="#555550" font-family="Inter,PingFang SC">上传 + 冻结，不建单</text>
+
+        <rect x="556" y="122" width="206" height="52" rx="4" fill="#B7DF32" stroke="#111"/>
+        <text x="568" y="144" font-size="13" font-weight="700" fill="#111" font-family="Inter,PingFang SC">⑦ submit --stage b</text>
+        <text x="568" y="162" font-size="11.5" fill="#111" font-family="Inter,PingFang SC">建单，一次 US$0.373，不退</text>
+
+        <text x="556" y="200" font-size="11.5" fill="#555550" font-family="Inter,PingFang SC">产物：</text>
+        <text x="556" y="218" font-size="11" fill="#111" font-family="SF Mono,Menlo,monospace">tasks/&lt;款号&gt;/vNNN.json</text>
+
+        <rect x="556" y="232" width="188" height="20" rx="10" fill="#FFFFFF" stroke="#111"/>
+        <text x="566" y="246" font-size="11" fill="#111" font-family="Inter,PingFang SC">必须有主管授权标志</text>
+      </g>
+
+      <!-- 阶段 4 -->
+      <g>
+        <rect x="808" y="8" width="228" height="252" rx="6" fill="#FFFFFF" stroke="#111" stroke-width="1.4"/>
+        <rect x="808" y="8" width="228" height="34" rx="6" fill="#111"/>
+        <text x="824" y="30" fill="#F7F7F3" font-size="13" font-weight="700" font-family="Inter,PingFang SC">阶段 4 · 收口</text>
+
+        <rect x="824" y="58" width="196" height="66" rx="4" fill="#F7F7F3" stroke="#D8D8CF"/>
+        <text x="836" y="78" font-size="13" font-weight="700" fill="#111" font-family="Inter,PingFang SC">⑧ poll + finalize</text>
+        <text x="836" y="96" font-size="11.5" fill="#555550" font-family="Inter,PingFang SC">下载原片 · 裁 240 帧</text>
+        <text x="836" y="112" font-size="11.5" fill="#555550" font-family="Inter,PingFang SC">· 换同窗口参考原声</text>
+
+        <rect x="824" y="134" width="196" height="52" rx="4" fill="#F7F7F3" stroke="#D8D8CF"/>
+        <text x="836" y="156" font-size="13" font-weight="700" fill="#111" font-family="Inter,PingFang SC">⑨ qc</text>
+        <text x="836" y="174" font-size="11.5" fill="#555550" font-family="Inter,PingFang SC">三道闸门 + 抽帧证据</text>
+
+        <text x="824" y="208" font-size="11.5" fill="#555550" font-family="Inter,PingFang SC">产物：</text>
+        <text x="824" y="226" font-size="11.5" fill="#111" font-family="SF Mono,Menlo,monospace">00_直接看成片/vNNN.mp4</text>
+
+        <rect x="824" y="236" width="150" height="20" rx="10" fill="#111"/>
+        <text x="834" y="250" font-size="11" fill="#F7F7F3" font-family="Inter,PingFang SC">机器过 + 人眼看</text>
+      </g>
+
+      <!-- 箭头 -->
+      <line x1="242" y1="134" x2="268" y2="134" stroke="#111" stroke-width="1.6" marker-end="url(#ah)"/>
+      <line x1="510" y1="134" x2="536" y2="134" stroke="#111" stroke-width="1.6" marker-end="url(#ah)"/>
+      <line x1="778" y1="134" x2="804" y2="134" stroke="#111" stroke-width="1.6" marker-end="url(#ah)"/>
+
+      <!-- 入口 / 出口 -->
+      <rect x="4" y="286" width="1032" height="34" rx="4" fill="#111"/>
+      <text x="20" y="308" font-size="12.5" fill="#F7F7F3" font-family="Inter,PingFang SC">入口：素材盘 &lt;款号&gt;/1..4（场景参考 / 反面 / 细节 / 动作参考）　　　　　　　　　　出口：02_待审核/MiniMax/&lt;款号&gt;/&lt;日期&gt;/00_直接看成片/</text>
+
+      <text x="4" y="348" font-size="11.5" fill="#555550" font-family="Inter,PingFang SC">
+        绿底 = 花钱动作　　　白底粗框 = 有护栏的关键节点　　　任一闸门不过就停，不要往下推
+      </text>
+    </svg>
+    <figcaption>图 1　四阶段九步。阶段 2 里“骨架人眼过”最容易被跳过，跳过就会交出畸形人体。</figcaption>
+  </figure>
+
+  <h2>二、三分钟装好环境</h2>
+  <p>只做一次。装完会自检三项：ffmpeg、引擎、API Key，缺哪项会直接说。</p>
+  <pre><code>python scripts/init_project.py --root "D:/视频项目" --venv --install</code></pre>
+  <div class="grid2">
+    <div>
+      <h3>它会做什么</h3>
+      <ul class="tight">
+        <li>建 15 个目录（素材库 / 待审核 / 历史版本 / 处理日志 / 配置 / 桥接）</li>
+        <li>把引擎代码装进 <code>src/</code> 与 <code>tools/</code></li>
+        <li>写 <code>requirements.txt</code>、<code>.env.example</code>、项目说明</li>
+        <li>下载姿态模型（骨架分镜要用）</li>
+      </ul>
+    </div>
+    <div>
+      <h3>你需要准备</h3>
+      <ul class="tight">
+        <li><code>ffmpeg.exe</code> → 设 <code>KLING_FFMPEG</code>，或放进 <code>tools/</code></li>
+        <li><code>AIMAXHUG_API_KEY</code> → 环境变量，或项目根的 <code>.env</code></li>
+        <li>Python 3.10–3.12（mediapipe 限制）</li>
+      </ul>
+    </div>
+  </div>
+
+  <h2>三、九步，每步一句话</h2>
+  <div class="steps">
+
+    <div class="step">
+      <span class="no">1</span><span class="t">接款</span>
+      <span class="cmd">new_sku.py --sku &lt;款号&gt;</span>
+      <dl>
+        <dt>产出</dt><dd>素材拷进 <code>01_素材库/</code>、真实时长、活动度曲线、<code>sku.config.json</code> 模板、交付目录</dd>
+        <dt>要看的</dt><dd>它会打印「窗口起点上限」和三项体检告警，尤其是<b>反面图四组 MD5 相同</b></dd>
+        <dt>停</dt><dd>款号在素材盘不存在 → 列相近款号问主管，不改数字</dd>
+      </dl>
+    </div>
+
+    <div class="step">
+      <span class="no">2</span><span class="t">填配置</span>
+      <span class="cmd">编辑 _check/&lt;款号&gt;/sku.config.json</span>
+      <dl>
+        <dt>填八个字段</dt><dd><code>girl</code> 人物 · <code>outfit</code> 服装 · <code>setting</code> 场景 · <code>setting_short</code> 简称 · <code>neg</code> 排除项 · <code>sound</code> 环境声 · <code>beats</code> 动作节拍 · <code>back_crop</code> 反面裁切框</dd>
+        <dt>两条硬约束</dt><dd>窗口起点 ≤ 上限；节拍每段 ≤1.5 s 且首尾相接铺满 10 s</dd>
+      </dl>
+    </div>
+
+    <div class="step">
+      <span class="no">3</span><span class="t">骨架分镜</span>
+      <span class="cmd">skeleton.py --sku &lt;款号&gt;</span>
+      <dl>
+        <dt>产出</dt><dd>8 格灰底亮绿骨架，只承担「人体尺度 + 站姿」，动作来自参考片</dd>
+        <dt>必须人眼过</dt><dd>手臂折三角、拉成直线、双腿交叉 X、单腿悬空、头身分离 → 全部不可用</dd>
+        <dt>修法</dt><dd><code>--probe 组:秒1,秒2</code> 挑干净帧 → <code>--fixed 组:秒</code> 画满 8 格</dd>
+      </dl>
+    </div>
+
+    <div class="step">
+      <span class="no">4</span><span class="t">打包</span>
+      <span class="cmd">build_pack.py --sku &lt;款号&gt;</span>
+      <dl>
+        <dt>产出</dt><dd>场景图 / 反面图 / 平铺图 / 骨架图 + 4.9 s 参考切片（压到 1 MB 内）+ manifest</dd>
+        <dt>最容易错</dt><dd><code>back_crop</code>：反面图常是另一件衣服或另一双鞋，只留腰到脚踝，别整张喂</dd>
+      </dl>
+    </div>
+
+    <div class="step">
+      <span class="no">5</span><span class="t">写提示词</span>
+      <span class="cmd">make_prompts.py --sku &lt;款号&gt;</span>
+      <dl>
+        <dt>产出</dt><dd>四组提示词 + 机器复核（≤7000 字符、段 ≤1.5 s、铺满 10 s、无含糊停顿）</dd>
+        <dt>不通过</dt><dd>回去拆长段、补秒数，别硬提；停顿时禁用 <code>for a moment</code></dd>
+      </dl>
+    </div>
+
+    <div class="step">
+      <span class="no">6</span><span class="t">上传冻结</span>
+      <span class="cmd">submit.py --stage a</span>
+      <dl>
+        <dt>花钱</dt><dd><span class="chip free">免费</span>可反复重来，不建单</dd>
+        <dt>产出</dt><dd>请求体冻结（含 SHA），提交只认这份字节</dd>
+      </dl>
+    </div>
+
+    <div class="step">
+      <span class="no">7</span><span class="t">建单</span>
+      <span class="cmd">submit.py --stage b --versions v001 … --i-have-supervisor-approval</span>
+      <dl>
+        <dt>花钱</dt><dd><span class="chip paid">$0.373 / 组</span>失败不退、不可重试</dd>
+        <dt>拿不到 task_id</dt><dd>~20 秒报错 = 连接被掐，用 <code>--mode curl</code> 重发同一份 body，<b>不要换版本号</b></dd>
+      </dl>
+    </div>
+
+    <div class="step">
+      <span class="no">8</span><span class="t">下载与收口</span>
+      <span class="cmd">poll.py --download　→　finalize.py --group N --version vNNN</span>
+      <dl>
+        <dt>为什么还要收口</dt><dd>供应商回 10.13 s / 243 帧，本地裁到 240 帧 / 10.000 s；音轨整条换成本组参考片同一 10 秒窗口的原声</dd>
+        <dt>重出</dt><dd>版本号必须显式给，否则会覆盖 v001</dd>
+      </dl>
+    </div>
+
+    <div class="step wide">
+      <span class="no">9</span><span class="t">质检</span>
+      <span class="cmd">qc.py --sku &lt;款号&gt;</span>
+      <dl>
+        <dt>机器三道</dt><dd>机位（无推镜/无单向运镜）· 动作（无长静止）· 音轨（满 10 s、电平平稳）</dd>
+        <dt>再人眼四看</dt><dd>背景跳变 · 服装漂色 · 第二个人 · 具象道具变形（要放大到 500 px 看）</dd>
+      </dl>
+    </div>
+
+  </div>
+
+  <h2>四、目录长什么样</h2>
+  <p>新同事最容易迷路的地方。记住一句：<b>素材在 01，中间产物在 04，交付在 02，配置在 _check。</b></p>
+  <div class="tree">&lt;项目&gt;/
+├── 01_素材库/&lt;款号&gt;/&lt;组&gt;/          <i>原始素材，不改名不剪</i>
+├── 02_待审核/MiniMax/&lt;款号&gt;/&lt;日期&gt;/
+│   ├── 00_直接看成片/vNNN.mp4        <i>★ 交付物，主管只看这里</i>
+│   └── _记录/{供应商原片,证据图,不合格-待重出,候选}
+├── 04_历史版本/&lt;款号&gt;/minimax-G&lt;组&gt;-&lt;版本&gt;-&lt;日期&gt;/
+│   <i>四图 + 参考切片 + manifest，重出时对照用</i>
+├── 06_处理日志/&lt;日期&gt;_&lt;款号&gt;N组/     <i>任务终态 JSON</i>
+├── _check/&lt;款号&gt;/sku.config.json     <i>★ 这一款的唯一事实来源</i>
+├── .minimax_bridge/{manifests,prompts,tasks,…}/&lt;款号&gt;/
+├── models/pose_landmarker_lite.task
+├── tools/ · src/                     <i>引擎，别改</i>
+└── .env                              <i>AIMAXHUG_API_KEY</i></div>
+
+  <h2>五、四道闸门：什么算是「过了」</h2>
+  <table>
+    <thead><tr><th style="width:14%">闸门</th><th style="width:12%">谁判</th><th>不合格长什么样</th><th style="width:26%">怎么办</th></tr></thead>
+    <tbody>
+      <tr><td><b>骨架</b></td><td>人眼</td><td>手臂折三角 / 被拉成直线、双腿交叉 X、单腿悬空、头身分离</td><td><code>--probe</code> 挑干净帧，<code>--fixed</code> 重画</td></tr>
+      <tr><td><b>提示词</b></td><td>机器</td><td>超 7000 字符、单段 &gt;1.5 s、有空档、有 <code>for a moment</code></td><td>拆段、补秒数、删冗词</td></tr>
+      <tr><td><b>花钱</b></td><td>人</td><td>没授权就建单</td><td>脚本会拦；授权话术要写进审批件</td></tr>
+      <tr><td><b>质检</b></td><td>机器 + 人眼</td><td>机位 p90 偏高 / 有推镜 / 音轨不满 10 s / 背景跳变 / 多出一个人 / 道具变形</td><td>归因后重出；旧版移进「不合格-待重出」</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout">
+    <b>一句话记住顺序：</b>先看图（画面里的人对不对）→ 再看衣服（有没有串版、漂色）→ 再看场景（有没有跳变）→ 最后看动作节奏。
+    机器只会告诉你「抖没抖」，不会告诉你「对不对」。
+  </div>
+
+  <h2>六、踩坑速查（照现象查）</h2>
+  <table>
+    <thead><tr><th style="width:38%">现象</th><th>真因与处置</th></tr></thead>
+    <tbody>
+      <tr><td>成片中间突然多出一扇门 / 一个消防箱</td><td>动作节拍绑定了参考片里的道具。改成 Picture 1 里真实存在的锚点；污染严重就重做参考片背景（改字通常没用）</td></tr>
+      <tr><td>转身后背上出现条纹</td><td>反面图是另一件衣服。只裁腰以下，上衣背面交给文字锁句</td></tr>
+      <tr><td>某组鞋色和参考图不一样</td><td>反面裁切把鞋带进来了。裁到不含鞋，鞋只认 Picture 1</td></tr>
+      <tr><td>提示词写着「走向镜头」，成片变半身</td><td>没钉死构图。加「head to the soles of her shoes, from the first frame to the last」</td></tr>
+      <tr><td>提交报窗口越界</td><td>容器 Duration 比视频流真值长。用脚本打印的「窗口起点上限」</td></tr>
+      <tr><td>提交 ~20 秒报错、拿不到 task_id</td><td>连接被掐。同一份 body 用 <code>--mode curl</code>，<b>不要换版本号</b></td></tr>
+      <tr><td>上传卡住 / empty response</td><td>网关只有 20–25 KB/s。切片压到 1 MB 内，重试 1–2 次</td></tr>
+      <tr><td>音轨比视频短 0.2 s</td><td>收口时补 <code>apad</code>，裁到 10.000 s</td></tr>
+      <tr><td>缩略图里道具像「一条红条」</td><td>170 px 误判。放大到 500 px 以上再判形态</td></tr>
+    </tbody>
+  </table>
+
+  <h2>七、什么时候停下来问主管</h2>
+  <div class="grid2">
+    <div class="callout bad">
+      <b>立刻停</b>
+      <ul class="tight">
+        <li>款号在素材盘不存在，或有多个相近款号</li>
+        <li>要额外花钱（重出、换窗口重来）</li>
+        <li>素材本身有硬伤：反面是另一件衣服、参考片有绕不开的污染、时长不够 10 s</li>
+      </ul>
+    </div>
+    <div class="callout">
+      <b>列证据让主管定</b>
+      <ul class="tight">
+        <li>机器全过，但目视有争议：鞋色、发长、配饰漂移</li>
+        <li>同一位置连续两次跳变（说明不是措辞问题，要给方案而不是再试一次）</li>
+      </ul>
+      <p style="margin-top:8px;font-size:13px;color:#555550">不放行、不偷偷重出，两种情况都要写清「病根 + 修法 + 花费」。</p>
+    </div>
+  </div>
+
+  <h2>八、命令速查</h2>
+  <pre><code># 装环境（一次）
+python scripts/init_project.py --root "D:/视频项目" --venv --install
+
+# 接一款
+python scripts/new_sku.py --sku KF96467710
+#   → 填 _check/KF96467710/sku.config.json（八个字段）
+
+python scripts/skeleton.py --sku KF96467710
+python scripts/build_pack.py --sku KF96467710
+python scripts/make_prompts.py --sku KF96467710
+
+python scripts/submit.py --sku KF96467710 --stage a --dry-run      # 先预检
+python scripts/submit.py --sku KF96467710 --stage a                # 上传冻结（免费）
+python scripts/submit.py --sku KF96467710 --stage b --versions v001 v002 v003 v004 \
+        --i-have-supervisor-approval                                # 建单（扣费）
+
+python scripts/poll.py --sku KF96467710 --download
+python scripts/finalize.py --sku KF96467710 --group 1 --version v001
+python scripts/qc.py --sku KF96467710</code></pre>
+
+  <div class="foot">
+    技能：<code>minimax-sku-video</code>　·　模型：<code>minimax-h3-pro-768p</code>　·　10 s / 9:16 / 768×1344 / 24 fps<br>
+    详细判据见 <code>references/pipeline.md</code>（全流程）、<code>prompt-spec.md</code>（提示词写法）、
+    <code>pitfalls.md</code>（13 条踩坑）、<code>layout.md</code>（目录与命名）。
+  </div>
+
+</div>
+</body>
+</html>

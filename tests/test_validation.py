@@ -76,6 +76,8 @@ class FakeCapture:
         return False
 
     def read(self):
+        if self.position >= self.frame_count:
+            return False, None
         if self.position in self.failing_frames:
             return False, None
         if self.bad_shape:
@@ -122,6 +124,37 @@ def test_validate_decodes_first_middle_and_last_and_serializes_safe_fields(video
     assert set(result.to_dict()) == {
         "ok", "errors", "width", "height", "duration", "decoder_backend", "file_size", "sha256"
     }
+
+
+def test_validate_full_decode_rejects_corrupt_unsampled_frame(video_file):
+    capture = FakeCapture(frame_count=300, fps=30.0, failing_frames={60})
+
+    result = validate_video(
+        video_file,
+        decoder=decoder_for(capture),
+        write_report=False,
+        decode_all_frames=True,
+    )
+
+    assert result.ok is False
+    assert "完整解码" in " ".join(result.errors)
+    assert capture.read_count == 60
+    assert capture.released is True
+
+
+def test_validate_full_decode_reads_every_advertised_frame(video_file):
+    capture = FakeCapture(frame_count=5, fps=0.5)
+
+    result = validate_video(
+        video_file,
+        decoder=decoder_for(capture),
+        write_report=False,
+        decode_all_frames=True,
+    )
+
+    assert result.ok is True
+    assert capture.read_count == 5
+    assert capture.requested == [0]
 
 
 @pytest.mark.parametrize(
@@ -243,13 +276,27 @@ def test_validate_accepts_one_percent_aspect_ratio_boundary(video_file):
     assert result.ok is True
 
 
-def test_validate_rejects_aspect_ratio_beyond_one_percent(video_file):
+def test_validate_accepts_any_portrait_aspect_ratio(video_file):
     capture = FakeCapture(width=890, height=1600)
 
     result = validate_video(video_file, decoder=decoder_for(capture), write_report=False)
 
+    assert result.ok is True
+    assert result.width / result.height == pytest.approx(890 / 1600)
+
+
+def test_validate_rejects_landscape_output_even_when_specific_ratio_is_not_required(video_file):
+    capture = FakeCapture(width=160, height=90)
+
+    result = validate_video(
+        video_file,
+        decoder=decoder_for(capture),
+        expected_aspect_ratio=160 / 90,
+        write_report=False,
+    )
+
     assert result.ok is False
-    assert any("9:16" in error for error in result.errors)
+    assert any("竖版" in error for error in result.errors)
 
 
 def test_validate_rejects_empty_file_without_constructing_decoder(tmp_path):

@@ -1,0 +1,45 @@
+{
+  "sku": "YF96453350",
+  "group": 1,
+  "version": "v001",
+  "task_id": "task_DTeddxTtrbtUSCxlzBRIA2JoBJw5qd6s",
+  "original": "F:\\桌面 历史资料\\个人资料总\\gggpt\\项目\\02图生视频-可灵\\02_待审核\\MiniMax\\YF96453350\\20261117\\_记录\\供应商原片\\YF96453350_G1_v001_供应商原片.mp4",
+  "original_sha256": "a03ef9a9c7f5238222b3698b61e79f6f0feb715aaa7491e87fa0a7b28e3028d9",
+  "source": "F:\\桌面 历史资料\\个人资料总\\gggpt\\项目\\02图生视频-可灵\\.minimax_bridge\\staging\\dot_new_new8_20261116_YF96453350\\G1_R02\\assets\\action_source.mp4",
+  "source_sha256": "134c96a423c3ac5a398591bffcc9e99fff5390736912829bf3ee21477c787440",
+  "source_audio_window": [
+    0.5,
+    10.5
+  ],
+  "raw_spec": {
+    "duration": 10.13,
+    "size": [
+      768,
+      1344
+    ],
+    "fps": 24.0,
+    "rate": 32000,
+    "channels": 2,
+    "has_audio": true
+  },
+  "raw_video": {
+    "stream_hash": "SHA256=211885c9c274a7ca32d8117fa1514f92be01a81e3349d112e0a1d203af0d91e4",
+    "decoded_frames": 243
+  },
+  "source_audio_spec": {
+    "duration": 15.0,
+    "size": [
+      720,
+      1280
+    ],
+    "fps": 29.93,
+    "rate": 44100,
+    "channels": 2,
+    "has_audio": true
+  },
+  "visual_review": "pending",
+  "delivery": "not_final",
+  "direct_pending": "F:\\桌面 历史资料\\个人资料总\\gggpt\\项目\\02图生视频-可灵\\02_待审核\\MiniMax\\YF96453350\\20261117\\00_直接看成片\\YF96453350_G1_v001_未通过-待复审_已静音.mp4",
+  "pending_sha256": "708a99cc180bb5a1ed57426d59f35942eb715a73f8683ec9c9239c964cc9b387",
+  "audio_stage": "silenced_pending_same_group_audio_review"
+}

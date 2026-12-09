@@ -109,16 +109,28 @@ def test_scan_rejects_unsupported_files_instead_of_omitting_them(project, make_i
     make_image(sku_dir(project) / "02侧面.jpg")
     (sku_dir(project) / "03背面.gif").write_bytes(b"not a supported image")
 
-    with pytest.raises(AssetError, match="不支持.*03背面.gif"):
+    with pytest.raises(AssetError, match="不支持或无法识别.*03背面.gif"):
         scan_sku_images(project, "KF1")
 
 
-def test_scan_rejects_suffix_that_does_not_match_image_format(project, make_image):
+def test_scan_accepts_image_content_when_suffix_does_not_match(project, make_image):
     make_image(sku_dir(project) / "01正面.jpg", image_format="PNG")
     make_image(sku_dir(project) / "02侧面.jpg")
 
-    with pytest.raises(AssetError, match="扩展名与图片格式不一致"):
-        scan_sku_images(project, "KF1")
+    assets = scan_sku_images(project, "KF1")
+
+    assert len(assets) == 2
+
+
+def test_scan_and_prepare_accept_arbitrary_decodable_image_suffixes(project, make_image, tmp_path):
+    front = make_image(sku_dir(project) / "01正面.bin", image_format="TIFF")
+    reference = make_image(sku_dir(project) / "02背面.tiff", image_format="TIFF")
+
+    assets = scan_sku_images(project, "KF1")
+    prepared = prepare_api_images(assets, tmp_path / "run")
+
+    assert {asset.path for asset in assets} == {front, reference}
+    assert all(item.api_path.suffix.lower() in {".jpg", ".png"} for item in (prepared.frontal, *prepared.references))
 
 
 def test_current_sku_preflight_classifies_only_local_files_and_marks_ambiguous_names(tmp_path):
@@ -180,6 +192,8 @@ def test_readonly_integration_on_formal_materials_directory():
     folder = root / "01_素材库" / sku
     if not folder.is_dir():
         pytest.skip("formal project sample is not present in this checkout")
+    if not (folder / "需求.txt").is_file():
+        pytest.skip("该款为 1–5 分组结构，不走根目录平铺+需求.txt 的老式扫描路径")
 
     before = {
         item.name: (item.stat().st_size, item.stat().st_mtime_ns)

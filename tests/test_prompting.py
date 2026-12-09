@@ -13,6 +13,7 @@ from kling_workflow.models import ShotPlan
 from kling_workflow.prompting import (
     GARMENT_PROTECTION_SUFFIX,
     OBJECT_CONTINUITY_SUFFIX,
+    PORTRAIT_OUTPUT_RULE,
     PromptError,
     build_video_payload,
     prompt_sha256,
@@ -31,6 +32,13 @@ def valid_shot(index=1, duration=5, action="模特正面自然站立"):
         duration=duration,
         prompt=f"<<<element_1>>> {action}。{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}",
     )
+
+
+def reviewed_prompt_kwargs(prompt="完整已审核最终提示词：全动作时间线、引用映射和 9:16 方向硬限制。"):
+    return {
+        "full_prompt_markdown": prompt,
+        "confirmed_prompt_sha256": prompt_sha256(prompt),
+    }
 
 
 def png_frame_bytes(size=(1080, 1920)):
@@ -88,19 +96,21 @@ def test_validate_shots_requires_exact_total_duration_without_fixed_ten_second_c
     validate_shots([valid_shot(1, 11)], duration=11)
 
 
-def test_validate_shots_requires_requested_duration_to_be_an_integer():
-    with pytest.raises(PromptError, match="10.5 秒.*整数秒"):
-        validate_shots([valid_shot(1, 10.5)], duration=10.5)
+def test_validate_shots_accepts_finite_fractional_durations_and_exact_decimal_sum():
+    validate_shots([valid_shot(1, 0.1), valid_shot(2, 0.2)], duration=0.3)
+    with pytest.raises(PromptError, match="分镜总时长必须等于 0.31 秒"):
+        validate_shots([valid_shot(1, 0.1), valid_shot(2, 0.2)], duration=0.31)
 
 
-def test_non_integer_duration_is_rejected_before_building_kling_request(tmp_path):
+def test_non_integer_duration_is_rejected_at_api_contract_boundary(tmp_path):
     prepared = make_prepared_frame(tmp_path, "first-frame.png", png_frame_bytes())
-    with pytest.raises(PromptError, match="4.5 秒.*整数秒.*取整"):
+    with pytest.raises(PromptError, match="API.*整数秒.*4.5"):
         build_video_payload(
             prepared,
             [valid_shot(1, 4.5)],
             element_id=123,
             external_task_id="offline-run",
+            **reviewed_prompt_kwargs(),
         )
 
 
@@ -127,6 +137,27 @@ def test_reference_duration_is_the_only_shot_total_and_4_point_5_cannot_be_exten
         )
 
 
+def test_fractional_reference_duration_can_be_reviewed_without_changing_its_exact_duration():
+    markdown = render_prompt_markdown(
+        [valid_shot(1, 4.5)], duration=4.5, reference_duration_seconds=4.5
+    )
+    assert "总时长：4.5 秒" in markdown
+    assert "参考时长：4.5 秒" in markdown
+    assert "原速" in markdown
+
+
+def test_rendered_prompt_applies_jump_replacement_policy_to_future_storyboards():
+    markdown = render_prompt_markdown(
+        [valid_shot(1, 10)], duration=10, reference_duration_seconds=10
+    )
+
+    assert "跳跃动作默认删除" in markdown
+    assert "同组参考视频后 5 秒" in markdown
+    assert "后 5 秒没有可用替代动作" in markdown
+    assert "跳跃放在成片结尾" in markdown
+    assert "全部可见动作按原顺序保留，不得删减" not in markdown
+
+
 def test_integral_float_shot_durations_are_encoded_as_exact_integer_seconds(tmp_path):
     prepared = make_prepared_frame(tmp_path, "first-frame.png", png_frame_bytes())
     payload = build_video_payload(
@@ -134,16 +165,32 @@ def test_integral_float_shot_durations_are_encoded_as_exact_integer_seconds(tmp_
         [valid_shot(1, 2.0), valid_shot(2, 2.0, "缓慢转身")],
         element_id=123,
         external_task_id="offline-run",
+        **reviewed_prompt_kwargs(),
     )
     assert payload["duration"] == "4"
-    assert [shot["duration"] for shot in payload["multi_prompt"]] == ["2", "2"]
+    assert payload["multi_shot"] is False
+    assert "multi_prompt" not in payload
+    assert payload["prompt"] == reviewed_prompt_kwargs()["full_prompt_markdown"]
     assert not {"speed", "motion_speed"}.intersection(payload)
+
+
+def test_fractional_multi_shot_duration_is_never_rounded_into_api_payload(tmp_path):
+    prepared = make_prepared_frame(tmp_path, "first-frame.png", png_frame_bytes())
+    with pytest.raises(PromptError, match="API.*整数秒.*4.5"):
+        build_video_payload(
+            prepared,
+            [valid_shot(1, 2.25), valid_shot(2, 2.25)],
+            element_id=123,
+            external_task_id="offline-run",
+            **reviewed_prompt_kwargs(),
+        )
 
 
 def test_video_payload_sets_standard_speed_explicitly(tmp_path):
     prepared = make_prepared_frame(tmp_path, "first-frame.png", png_frame_bytes())
     payload = build_video_payload(
-        prepared, [valid_shot(1, 4)], element_id=123, external_task_id="offline-run"
+        prepared, [valid_shot(1, 4)], element_id=123, external_task_id="offline-run",
+        **reviewed_prompt_kwargs(),
     )
     assert payload["local_generation_policy"]["speed"] == "standard"
 
@@ -259,12 +306,12 @@ def test_confirmed_baseline_still_rejects_adding_a_second_prop():
 
 def test_fixed_rules_must_appear_once_in_canonical_tail_order():
     prompts = [
+        # 两条约束各出现一次但结尾附加了额外文本，尾缀不在末尾，
+        # 必须命中固定保护约束错误而不是字符上限错误。
+        f"<<<element_1>>>{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}额外结尾",
+        # 顺序错位：物品连续性在前、服装保护在后。
         (
-            f"<<<element_1>>> 模特自然转身。{GARMENT_PROTECTION_SUFFIX}"
-            f"{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}"
-        ),
-        (
-            f"<<<element_1>>> 模特自然转身。{OBJECT_CONTINUITY_SUFFIX}"
+            f"<<<element_1>>>{OBJECT_CONTINUITY_SUFFIX}"
             f"{GARMENT_PROTECTION_SUFFIX}"
         ),
     ]
@@ -284,7 +331,7 @@ def test_validate_shots_enforces_per_shot_prompt_character_limit():
         validate_shots([ShotPlan(1, 10, too_long)], duration=10)
 
 
-def test_two_fixed_rules_preserve_exact_512_character_budget_and_payload_without_truncation(tmp_path):
+def test_two_fixed_rules_preserve_exact_512_character_budget_and_payload_appends_portrait_limit(tmp_path):
     prefix = "<<<element_1>>> "
     fixed_tail = f"{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}"
     exact_512 = prefix + ("动" * (512 - len(prefix) - len(fixed_tail))) + fixed_tail
@@ -301,9 +348,9 @@ def test_two_fixed_rules_preserve_exact_512_character_budget_and_payload_without
         [shot],
         element_id=7,
         external_task_id="budget-test",
+        **reviewed_prompt_kwargs("完整提示词不由 shot.prompt 派生。"),
     )
-    assert payload["prompt"] == exact_512
-    assert len(payload["prompt"]) == 512
+    assert payload["prompt"] == "完整提示词不由 shot.prompt 派生。"
 
 
 def test_render_prompt_markdown_is_reviewable_and_hash_is_deterministic():
@@ -328,8 +375,9 @@ def test_render_prompt_markdown_is_reviewable_and_hash_is_deterministic():
 
     assert markdown.startswith("# 可灵图生视频提示词（等待确认）")
     assert "款号：KF123456" in markdown
-    assert "严格沿用款号主参考图的原始比例" in markdown
-    assert "不补边、不裁切、不强制 9:16" in markdown
+    assert "固定 9:16" in markdown
+    assert "禁止生成横版" in markdown
+    assert "不得跟随横版动作参考改变输出方向" in markdown
     assert "模型：kling-v3" in markdown
     assert "模式：pro" in markdown
     assert "原生音频：关闭" in markdown
@@ -338,7 +386,7 @@ def test_render_prompt_markdown_is_reviewable_and_hash_is_deterministic():
     assert "缓慢转向侧面展示" in markdown
     assert markdown.count(GARMENT_PROTECTION_SUFFIX) == 2
     assert markdown.count(OBJECT_CONTINUITY_TEXT) == 3
-    assert "动作参考中的冲突物品一律忽略" in markdown
+    assert "动作参考中的包、手提袋、提绳一律忽略，人物双手保持空手" in markdown
     assert render_prompt_markdown(
         shots,
         duration=10,
@@ -348,6 +396,39 @@ def test_render_prompt_markdown_is_reviewable_and_hash_is_deterministic():
     assert prompt_sha256(markdown) == hashlib.sha256(markdown.encode("utf-8")).hexdigest()
     assert prompt_sha256(markdown) == prompt_sha256(markdown)
     assert len(prompt_sha256(markdown)) == 64
+
+
+def test_render_prompt_requires_fixed_nine_sixteen_portrait_output():
+    shot = ShotPlan(
+        1,
+        10,
+        f"<<<element_1>>> 模特正面展示并缓慢转身。{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_TEXT}",
+    )
+    markdown = render_prompt_markdown([shot], duration=10)
+
+    assert "高度必须大于宽度" in markdown
+    assert "固定 9:16" in markdown
+    assert "禁止生成横版" in markdown
+    assert "不得跟随横版动作参考改变输出方向" in markdown
+
+
+def test_render_prompt_includes_each_reference_role_and_file_mapping():
+    markdown = render_prompt_markdown(
+        [valid_shot(1, 8)],
+        duration=8,
+        analysis="动作参考视频：0-8秒全身连续转身。",
+        reference_mapping={
+            "主参考图": ["front.jpg"],
+            "服装细节参考": ["detail.png", "fabric.jpg"],
+            "场景参考": ["room.png"],
+            "动作参考视频": ["walk.mp4"],
+        },
+    )
+
+    assert "<<<element_1>>> ← 主参考图：front.jpg" in markdown
+    assert "服装细节参考：detail.png、fabric.jpg" in markdown
+    assert "场景参考：room.png" in markdown
+    assert "动作参考视频：walk.mp4" in markdown
 
 
 def test_render_prompt_markdown_canonicalizes_nested_analysis_for_stable_hashing():
@@ -636,6 +717,7 @@ def test_build_video_payload_rejects_frames_that_open_but_cannot_fully_decode(
     with pytest.raises(PromptError, match="首帧文件无法读取或已损坏"):
         build_video_payload(
             prepared, [valid_shot(1, 10)], element_id=163, external_task_id="run-1"
+            , **reviewed_prompt_kwargs()
         )
 
 
@@ -647,6 +729,7 @@ def test_build_video_payload_rejects_unsupported_prepared_frame_format(tmp_path)
     with pytest.raises(PromptError, match="首帧格式仅支持 PNG 或 JPEG"):
         build_video_payload(
             prepared, [valid_shot(1, 10)], element_id=163, external_task_id="run-1"
+            , **reviewed_prompt_kwargs()
         )
 
 
@@ -669,19 +752,18 @@ def test_build_video_payload_matches_kling_v3_pro_sound_off_portrait_contract(tm
     )
     shots = [valid_shot(1, 4), valid_shot(2, 6, "缓慢转身展示背面")]
 
+    final_prompt = render_prompt_markdown(shots, duration=10, sku="KF1", analysis="完整动作与镜头约束")
     payload = build_video_payload(
-        prepared, shots, element_id=163, external_task_id="run-1"
+        prepared, shots, element_id=163, external_task_id="run-1",
+        **reviewed_prompt_kwargs(final_prompt),
     )
 
     assert payload == {
         "model_name": "kling-v3",
         "image": base64.b64encode(frame_bytes).decode("ascii"),
-        "multi_shot": True,
-        "shot_type": "customize",
-        "multi_prompt": [
-            {"index": shot.index, "prompt": shot.prompt, "duration": str(shot.duration)}
-            for shot in shots
-        ],
+        "aspect_ratio": "9:16",
+        "multi_shot": False,
+        "prompt": final_prompt,
         "negative_prompt": "",
         "element_list": [{"element_id": 163}],
         "duration": "10",
@@ -692,7 +774,7 @@ def test_build_video_payload_matches_kling_v3_pro_sound_off_portrait_contract(tm
         "local_generation_policy": {"speed": "standard"},
     }
     assert not payload["image"].startswith("data:")
-    assert "prompt" not in payload
+    assert "multi_prompt" not in payload
 
 
 def test_build_video_payload_binds_full_confirmed_markdown_and_its_sha_to_each_shot(tmp_path):
@@ -709,10 +791,10 @@ def test_build_video_payload_binds_full_confirmed_markdown_and_its_sha_to_each_s
     shots = [valid_shot(1, 4), valid_shot(2, 6, "转身并展示背面")]
     confirmed = (
         "# 动作时间轴\n0.00-5.00 秒：正面行走。\n"
-        "# 压缩映射\n15.03 秒映射至 10 秒，动作按时间比例压缩。\n"
-        "# 全局约束\n人物、衣服、机位保持一致；禁止额外切镜。\n"
-        "# 负面约束\n不得改变服装颜色、版型或细节。\n"
-        "# 元素引用\n使用 <<<element_1>>>。\n"
+        "动作时间线：0-10秒正面行走并转身；固定机位，不新增切镜。\n"
+        "引用映射：主参考图<<<element_1>>>；音频遵循参考音轨要求。\n"
+        "仅允许竖版，画面高度必须大于宽度，固定9:16；禁止横版，不得跟随横版动作参考改变方向。\n"
+        f"{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}"
     )
     digest = prompt_sha256(confirmed)
 
@@ -725,12 +807,66 @@ def test_build_video_payload_binds_full_confirmed_markdown_and_its_sha_to_each_s
         confirmed_prompt_sha256=digest,
     )
 
-    assert all(confirmed in row["prompt"] for row in payload["multi_prompt"])
-    assert all(f"SHA-256: {digest}" in row["prompt"] for row in payload["multi_prompt"])
-    assert all(shot.prompt in row["prompt"] for shot, row in zip(shots, payload["multi_prompt"]))
+    assert payload["multi_shot"] is False
+    assert payload["prompt"].encode("utf-8") == confirmed.encode("utf-8")
+    assert payload["aspect_ratio"] == "9:16"
 
 
-def test_build_video_payload_rejects_first_frame_that_does_not_match_primary_image_ratio(tmp_path):
+def test_reviewed_final_prompt_is_sent_byte_for_byte_as_single_prompt_with_fixed_ratio(tmp_path):
+    first_frame = tmp_path / "first-frame.png"
+    first_frame.write_bytes(png_frame_bytes())
+    frontal = PreparedImage(
+        source=tmp_path / "01正面.jpg",
+        api_path=tmp_path / "01正面.jpg",
+        role="frontal",
+        source_sha256="a" * 64,
+        derived_sha256="b" * 64,
+    )
+    prepared = PreparedAssets("KF1", frontal, (), first_frame)
+    final_prompt = (
+        "主参考图<<<element_1>>>；动作0-4秒正面行走、转身展示背面，固定全身机位、连续镜头。\n"
+        "逐时间码完整动作：0-1秒正面站立，1-2秒右脚向前迈步，2-3秒自然转向侧面，3-4秒转身展示背面；"
+        "全程保持同一人物、同一景别与固定机位，主体居中并完整入镜，镜头不跟随、不摇移、不切镜，动作按原速连续呈现。"
+        "保持左右手自然摆动、头部与视线跟随身体转向，不新增摆拍停顿；服装正面和背面均完整可见，场景背景稳定，人物不走出画面。\n"
+        "引用分工：主参考图只确定人物与服装，动作参考只确定动作顺序速度，场景参考只确定背景氛围；各引用不得互相覆盖。\n"
+        "音频按参考音轨规则。仅允许竖版，画面高度必须大于宽度，固定9:16；禁止横版，"
+        "不得跟随横版动作参考改变方向。\n"
+        f"{GARMENT_PROTECTION_SUFFIX}{OBJECT_CONTINUITY_SUFFIX}"
+    )
+    assert len(final_prompt) > 512
+    payload = build_video_payload(
+        prepared,
+        [valid_shot(1, 4)],
+        element_id=163,
+        external_task_id="run-1",
+        full_prompt_markdown=final_prompt,
+        confirmed_prompt_sha256=prompt_sha256(final_prompt),
+    )
+
+    assert payload["aspect_ratio"] == "9:16"
+    assert payload["multi_shot"] is False
+    assert payload["prompt"].encode("utf-8") == final_prompt.encode("utf-8")
+
+
+def test_build_video_payload_requires_full_reviewed_prompt_and_matching_sha(tmp_path):
+    first_frame = tmp_path / "first-frame.png"
+    first_frame.write_bytes(png_frame_bytes())
+    image = PreparedImage(
+        source=tmp_path / "01正面.jpg",
+        api_path=tmp_path / "01正面.jpg",
+        role="frontal",
+        source_sha256="a" * 64,
+        derived_sha256="b" * 64,
+    )
+    prepared = PreparedAssets("KF1", image, (), first_frame)
+
+    with pytest.raises(PromptError, match="完整已审核最终提示词"):
+        build_video_payload(
+            prepared, [valid_shot(1, 10)], element_id=163, external_task_id="run-1"
+        )
+
+
+def test_build_video_payload_rejects_non_portrait_first_frame(tmp_path):
     first_frame = tmp_path / "square-frame.png"
     first_frame.write_bytes(png_frame_bytes((1080, 1080)))
     image = PreparedImage(
@@ -744,10 +880,37 @@ def test_build_video_payload_rejects_first_frame_that_does_not_match_primary_ima
     )
     prepared = PreparedAssets("KF1", image, (), first_frame)
 
-    with pytest.raises(PromptError, match="首帧比例与主参考图不一致"):
+    with pytest.raises(PromptError, match="首帧必须为竖版") as exc_info:
         build_video_payload(
-            prepared, [valid_shot(1, 10)], element_id=163, external_task_id="run-1"
+            prepared, [valid_shot(1, 10)], element_id=163, external_task_id="run-1",
+            **reviewed_prompt_kwargs(),
         )
+    assert "最终提交参数固定为 9:16" in str(exc_info.value)
+    assert "不固定具体比例" not in str(exc_info.value)
+
+
+def test_build_video_payload_submits_only_complete_reviewed_prompt(tmp_path):
+    first_frame = tmp_path / "portrait-frame.png"
+    first_frame.write_bytes(png_frame_bytes((900, 1600)))
+    image = PreparedImage(
+        source=tmp_path / "01正面.jpg",
+        api_path=tmp_path / "01正面.jpg",
+        role="frontal",
+        source_sha256="a" * 64,
+        derived_sha256="b" * 64,
+        width=600,
+        height=900,
+    )
+    prepared = PreparedAssets("KF1", image, (), first_frame)
+
+    payload = build_video_payload(
+        prepared, [valid_shot(1, 10)], element_id=163, external_task_id="run-1",
+        **reviewed_prompt_kwargs("审核原文：仅竖版，固定 9:16。"),
+    )
+
+    assert payload["prompt"] == "审核原文：仅竖版，固定 9:16。"
+    assert payload["multi_shot"] is False
+    assert "multi_prompt" not in payload
 
 
 def test_build_video_payload_rejects_invalid_element_and_external_task_id(tmp_path):
@@ -763,6 +926,6 @@ def test_build_video_payload_rejects_invalid_element_and_external_task_id(tmp_pa
     prepared = PreparedAssets("KF1", image, (), first_frame)
 
     with pytest.raises(PromptError, match="element_id"):
-        build_video_payload(prepared, [valid_shot(1, 10)], element_id=0, external_task_id="run-1")
+        build_video_payload(prepared, [valid_shot(1, 10)], element_id=0, external_task_id="run-1", **reviewed_prompt_kwargs())
     with pytest.raises(PromptError, match="external_task_id"):
-        build_video_payload(prepared, [valid_shot(1, 10)], element_id=163, external_task_id="")
+        build_video_payload(prepared, [valid_shot(1, 10)], element_id=163, external_task_id="", **reviewed_prompt_kwargs())

@@ -14,11 +14,17 @@ from typing import Callable
 import cv2
 import numpy as np
 
+from .media_audio import probe_audio, validate_audio
+
 
 _REPORT_NAME = "视频校验.json"
 _FRAME_POSITION_TOLERANCE = 0.25
 _BACKEND_NAME = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 _REPARSE_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+# 2026-11-05 主管口径：成片只卡宽度下限 720 px，高度不限，取消精确 9:16 门禁。
+# 提交载荷仍可请求 9:16（让平台尽量出竖版），但验收不再按比例拦截。
+MIN_OUTPUT_WIDTH = 720
 
 
 class VideoValidationError(RuntimeError):
@@ -35,9 +41,26 @@ class VideoValidation:
     decoder_backend: str | None
     file_size: int | None
     sha256: str | None
+    audio_status: str | None = None
+    audio_duration_seconds: float | None = None
+    audio_ok: bool | None = None
+    audio_silent: bool | None = None
+    audio_max_db: float | None = None
+    audio_silence_method: str | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        result = asdict(self)
+        for key in (
+            "audio_status",
+            "audio_duration_seconds",
+            "audio_ok",
+            "audio_silent",
+            "audio_max_db",
+            "audio_silence_method",
+        ):
+            if result.get(key) is None:
+                result.pop(key, None)
+        return result
 
 
 def validate_video(
@@ -46,8 +69,11 @@ def validate_video(
     decoder: Callable[[Path], object] | None = None,
     write_report: bool = True,
     expected_aspect_ratio: float = 9 / 16,
+    require_audio: bool = False,
+    decode_all_frames: bool = False,
+    expected_duration_seconds: float | None = None,
 ) -> VideoValidation:
-    """Decode representative frames and bind the report to one unchanged local MP4."""
+    """Decode sampled or all frames and bind the report to one unchanged local MP4."""
     errors: list[str] = []
     width: int | None = None
     height: int | None = None
@@ -55,6 +81,12 @@ def validate_video(
     backend: str | None = None
     file_size: int | None = None
     digest: str | None = None
+    audio_status: str | None = None
+    audio_duration_seconds: float | None = None
+    audio_ok: bool | None = None
+    audio_silent: bool | None = None
+    audio_max_db: float | None = None
+    audio_silence_method: str | None = None
     report_allowed = False
     capture: object | None = None
     identity_before: tuple[int, int, int, int] | None = None
@@ -121,16 +153,14 @@ def validate_video(
                             duration = frame_count / fps
                             if not math.isfinite(duration) or duration <= 0:
                                 errors.append("视频帧数、帧率、时长和宽高必须大于 0")
+                            elif (
+                                expected_duration_seconds is not None
+                                and round(duration, 3) != round(expected_duration_seconds, 3)
+                            ):
+                                errors.append("视频时长与预期时长不一致")
                             actual_ratio = width / height
-                            if abs(actual_ratio - expected_aspect_ratio) / expected_aspect_ratio > 0.01:
-                                ratio_label = (
-                                    "9:16"
-                                    if abs(expected_aspect_ratio - 9 / 16) <= 1e-9
-                                    else f"{expected_aspect_ratio:.4f}:1"
-                                )
-                                errors.append(
-                                    f"视频画幅必须与主参考图一致（目标比例 {ratio_label}，误差不超过 1%）"
-                                )
+                            if width >= height:
+                                errors.append("视频必须为竖版（高度大于宽度）；不固定具体比例，禁止横版视频")
 
                         if (
                             frame_count is not None
@@ -140,29 +170,60 @@ def validate_video(
                             and duration is not None
                             and math.isfinite(duration)
                             and duration > 0
-                            and abs(width / height - expected_aspect_ratio) / expected_aspect_ratio <= 0.01
+                            and width < height
                             and backend is not None
+                            and (
+                                expected_duration_seconds is None
+                                or round(duration, 3) == round(expected_duration_seconds, 3)
+                            )
                         ):
-                            for label, index in _target_frames(frame_count):
-                                try:
-                                    seeked = capture.set(cv2.CAP_PROP_POS_FRAMES, index)
-                                    if seeked is not True:
-                                        errors.append(f"视频{label}无法定位解码")
-                                        continue
-                                    if not _frame_position_matches(capture, index):
-                                        errors.append(f"视频{label}实际定位位置与目标帧不一致")
-                                        continue
-                                    success, frame = capture.read()
-                                    if success is not True or not _valid_frame(frame, width, height):
-                                        errors.append(f"视频{label}无法解码或帧尺寸无效")
-                                    if not _frame_position_matches(capture, index + 1):
-                                        errors.append(f"视频{label}解码后的帧位置与目标不一致")
-                                except Exception:
-                                    errors.append(f"视频{label}无法安全解码")
+                            if decode_all_frames:
+                                _decode_all_frames(capture, frame_count, width, height, errors)
+                            else:
+                                for label, index in _target_frames(frame_count):
+                                    try:
+                                        seeked = capture.set(cv2.CAP_PROP_POS_FRAMES, index)
+                                        if seeked is not True:
+                                            errors.append(f"视频{label}无法定位解码")
+                                            continue
+                                        if not _frame_position_matches(capture, index):
+                                            errors.append(f"视频{label}实际定位位置与目标帧不一致")
+                                            continue
+                                        success, frame = capture.read()
+                                        if success is not True or not _valid_frame(frame, width, height):
+                                            errors.append(f"视频{label}无法解码或帧尺寸无效")
+                                        if not _frame_position_matches(capture, index + 1):
+                                            errors.append(f"视频{label}解码后的帧位置与目标不一致")
+                                    except Exception:
+                                        errors.append(f"视频{label}无法安全解码")
             except Exception:
                 errors.append("视频无法通过 OpenCV 解码，请检查文件是否完整")
         elif not errors:
             errors.append("无法安全读取视频文件")
+        if require_audio and report_allowed and file_size:
+            audio_report = validate_audio(video_path, expected_duration=duration)
+            audio_status = audio_report.get("audio_status")
+            raw_audio_duration = audio_report.get("audio_duration_seconds")
+            audio_duration_seconds = (
+                float(raw_audio_duration)
+                if isinstance(raw_audio_duration, (int, float))
+                and not isinstance(raw_audio_duration, bool)
+                else None
+            )
+            audio_ok = audio_report.get("audio_ok") is True
+            raw_silent = audio_report.get("audio_silent")
+            audio_silent = raw_silent if isinstance(raw_silent, bool) else None
+            raw_max_db = audio_report.get("audio_max_db")
+            audio_max_db = (
+                float(raw_max_db)
+                if isinstance(raw_max_db, (int, float)) and not isinstance(raw_max_db, bool)
+                else None
+            )
+            raw_method = audio_report.get("audio_silence_method")
+            audio_silence_method = raw_method if isinstance(raw_method, str) else None
+            errors.extend(
+                item for item in audio_report.get("audio_errors", []) if isinstance(item, str)
+            )
     except Exception:
         errors.append("视频路径无效，无法安全校验")
     finally:
@@ -190,6 +251,12 @@ def validate_video(
         decoder_backend=backend,
         file_size=file_size,
         sha256=digest,
+        audio_status=audio_status,
+        audio_duration_seconds=audio_duration_seconds,
+        audio_ok=audio_ok,
+        audio_silent=audio_silent,
+        audio_max_db=audio_max_db,
+        audio_silence_method=audio_silence_method,
     )
     if write_report and report_allowed:
         _write_report(video_path.parent / _REPORT_NAME, result.to_dict())
@@ -222,6 +289,26 @@ def _target_frames(frame_count: int) -> tuple[tuple[str, int], ...]:
         ("中间帧", (frame_count - 1) // 2),
         ("末帧", frame_count - 1),
     )
+
+
+def _decode_all_frames(capture: object, frame_count: int, width: int, height: int, errors: list[str]) -> None:
+    try:
+        if capture.set(cv2.CAP_PROP_POS_FRAMES, 0) is not True or not _frame_position_matches(capture, 0):
+            errors.append("视频无法从头开始完整解码")
+            return
+        for frame_index in range(frame_count):
+            success, frame = capture.read()
+            if success is not True or not _valid_frame(frame, width, height):
+                errors.append("视频存在无法完整解码的帧或帧尺寸无效")
+                return
+            if not _frame_position_matches(capture, frame_index + 1):
+                errors.append("视频完整解码时帧位置不连续")
+                return
+        success, _ = capture.read()
+        if success is True:
+            errors.append("视频实际帧数超过声明帧数，无法完整解码")
+    except Exception:
+        errors.append("视频无法完整解码")
 
 
 def _valid_frame(frame: object, width: int, height: int) -> bool:

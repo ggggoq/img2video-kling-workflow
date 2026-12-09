@@ -1,0 +1,7 @@
+{
+  "provider": "aimaxhug",
+  "model": "Seedance-2.0-pro",
+  "resolution": "720p",
+  "aspect_ratio": "9:16",
+  "poll_interval_seconds": 10
+}

@@ -16,6 +16,14 @@ _SAFE_VERSION = re.compile(r"^(?:v[0-9]{3,6}|[0-9]{8}-[0-9]{6})$")
 _REPARSE_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _SAFE_STEP_MODELS = frozenset({"Luna", "Sol", "Web", "local"})
 _SAFE_STEP_ROLES = frozenset({"initial_draft", "review", "source_lookup", "query", "download"})
+_SAFE_CREATION_FAILURE_CATEGORIES = frozenset({
+    "credential_unavailable", "invalid_request_body", "request_build_error",
+    "connect_timeout", "connect_error", "read_timeout", "write_timeout",
+    "protocol_error", "other_transport_error", "transport_unknown",
+})
+_SAFE_CREATION_FAILURE_STAGES = frozenset({
+    "credential_lookup", "serialize", "request_build", "send", "client_call",
+})
 _LOG_SECRET_PATTERN = re.compile(
     r"(?i)(?:https?://|bearer\s|authorization|api[_ -]?key|secret|token|signed[_ -]?url)"
 )
@@ -174,6 +182,47 @@ class ProcessingLog:
         finally:
             self._finished = True
 
+    def set_paid_creation_status(self, status: str) -> None:
+        """Update the final audit state as a paid creation request is observed."""
+        transitions = {
+            "not_observed": {"not_observed", "creation_unknown", "task_known"},
+            "creation_unknown": {"creation_unknown", "task_known"},
+            # A batch may complete one serial create before recording the next
+            # create intent; each SKU/version still has its own durable task record.
+            "task_known": {"task_known", "creation_unknown"},
+        }
+        if self._finished:
+            raise ProcessingLogError("processing log already finished")
+        if type(status) is not str or status not in transitions.get(self._paid_creation_status, set()):
+            raise ProcessingLogError("invalid paid creation status transition")
+        self._paid_creation_status = status
+
+    def record_paid_creation_failure(self, *, category: str, stage: str) -> None:
+        """Append only fixed transport categories and stages; never raw exception data."""
+        if self._finished:
+            raise ProcessingLogError("processing log already finished")
+        if self._paid_creation_status != "creation_unknown":
+            raise ProcessingLogError("paid creation failure requires an unknown creation state")
+        if (type(category) is not str or category not in _SAFE_CREATION_FAILURE_CATEGORIES
+                or type(stage) is not str or stage not in _SAFE_CREATION_FAILURE_STAGES):
+            raise ProcessingLogError("invalid paid creation failure category or stage")
+        entry = {
+            "schema_version": 1,
+            "event": "paid_creation_failure",
+            "recorded_at_utc": _utc_timestamp(),
+            "paid_creation_status": "creation_unknown",
+            "failure_category": category,
+            "failure_stage": stage,
+            "model": "local",
+            "role": "command_result",
+            "reason": "记录创建请求的安全失败阶段",
+        }
+        try:
+            _write_all(self._handle, _encode_entry(entry))
+            os.fsync(self._handle)
+        except OSError as exc:
+            raise ProcessingLogError("cannot append paid creation failure") from exc
+
     def record_step(
         self,
         *,
@@ -233,6 +282,46 @@ class ProcessingLog:
             os.fsync(self._handle)
         except OSError as exc:
             raise ProcessingLogError("cannot append processing log step") from exc
+
+    def record_rejection_archive(
+        self,
+        *,
+        sku: str,
+        reference_folder: str,
+        source_path: str,
+        archive_path: str,
+        rejection_reason: str,
+        version: str | None = None,
+    ) -> None:
+        """Append the required evidence for one rejected-video archive copy."""
+        if self._finished:
+            raise ProcessingLogError("processing log already finished")
+        if _safe_optional(sku, _SAFE_SKU) is None:
+            raise ProcessingLogError("invalid processing log SKU context")
+        if version is not None and _safe_optional(version, _SAFE_VERSION) is None:
+            raise ProcessingLogError("invalid processing log version context")
+        if not all(
+            _safe_log_value(value, limit=2048, required=True)
+            for value in (reference_folder, source_path, archive_path)
+        ) or not _safe_log_value(rejection_reason, limit=512, required=True):
+            raise ProcessingLogError("processing log rejection archive fields are unsafe")
+        entry = {
+            "schema_version": 1,
+            "event": "review_rejection_archived",
+            "recorded_at_utc": _utc_timestamp(),
+            "sku": sku,
+            "reference_folder": reference_folder,
+            "source_video_path": source_path,
+            "archive_video_path": archive_path,
+            "rejection_reason": rejection_reason.strip(),
+        }
+        if version is not None:
+            entry["version"] = version
+        try:
+            _write_all(self._handle, _encode_entry(entry))
+            os.fsync(self._handle)
+        except OSError as exc:
+            raise ProcessingLogError("cannot append rejection archive log entry") from exc
 
 
 def _safe_log_value(value: object, *, limit: int, required: bool) -> bool:

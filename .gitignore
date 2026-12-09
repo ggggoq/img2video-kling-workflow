@@ -59,3 +59,11 @@ __pycache__/
 *.mkv
 *.env
 .env*
+
+# 2026-12-09：Windows/macOS 本地安装依赖与二进制不入库
+/wheelhouse/
+/.venv-pose/
+/tools/ffmpeg
+/tools/ffmpeg.exe
+/models/pose_landmarker_lite.task
+.DS_Store

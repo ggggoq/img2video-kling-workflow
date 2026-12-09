@@ -1,0 +1,3 @@
+# 2026-12-09: Keep the macOS launchers runnable after a Windows checkout.
+04系统配置/install-macos.sh text eol=lf
+04系统配置/run-macos.sh text eol=lf

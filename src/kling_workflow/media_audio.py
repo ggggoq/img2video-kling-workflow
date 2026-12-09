@@ -14,13 +14,13 @@ Two layers are provided on purpose:
 from __future__ import annotations
 
 import mmap
-import os
 import re
-import shutil
 import struct
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+
+from .local_media_paths import resolve_ffmpeg
 
 
 # A decoded track quieter than this is treated as digital silence.  Reference
@@ -199,31 +199,6 @@ def measure_audio(path: str | Path, *, ffmpeg: str | None = None) -> AudioMeasur
         median_sample_size=median,
         silent=silent,
     )
-
-
-def resolve_ffmpeg(explicit: str | None = None) -> str | None:
-    """Return an ffmpeg binary path from an argument, env var, project config or PATH."""
-    candidates: list[str] = []
-    if isinstance(explicit, str) and explicit.strip():
-        candidates.append(explicit.strip())
-    env_value = os.environ.get("KLING_FFMPEG")
-    if env_value:
-        candidates.append(env_value.strip())
-    config = Path(__file__).resolve().parents[2] / "04系统配置" / "ffmpeg路径.txt"
-    try:
-        if config.is_file():
-            first = config.read_text(encoding="utf-8").splitlines()
-            if first and first[0].strip():
-                candidates.append(first[0].strip())
-    except (OSError, UnicodeError):
-        pass
-    found = shutil.which("ffmpeg")
-    if found:
-        candidates.append(found)
-    for candidate in candidates:
-        if Path(candidate).is_file():
-            return candidate
-    return None
 
 
 def _silence_gaps(path: str | Path, ffmpeg: str | None = None) -> list[tuple[float, float]] | None:

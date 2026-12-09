@@ -1,8 +1,8 @@
 """按姿态速度挑选参考视频切片窗口（§6.7 硬规则的可执行实现）。
 
-用法（需要带 mediapipe 的解释器，本项目为 F:/jp_tmp_frames/venv_pose/Scripts/python.exe）：
+用法（需要带 mediapipe 的解释器，见《新电脑部署清单》）：
 
-    venv_pose/Scripts/python.exe tools/pick_ref_window.py --video "路径/动作参考_01.mp4"
+    python tools/pick_ref_window.py --video "路径/动作参考_01.mp4"
     ... --window 4.9 --top 3 --json out.json
 
 输出：排名前 N 的 4.9 秒窗口（起止秒、姿态速度总和），以及 0.5 秒粒度的速度曲线，
@@ -13,25 +13,21 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from kling_workflow.local_media_paths import pose_landmarker_path, require_ffmpeg  # noqa: E402
+
 KEY = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]
 L_HIP, R_HIP, L_SHO, R_SHO = 23, 24, 11, 12
 
 
-def which_ffmpeg() -> str:
-    for cand in (shutil.which("ffmpeg"), r"D:/ShadowBot/shadowbot-6.3.39/ffmpeg.exe"):
-        if cand and Path(cand).exists():
-            return cand
-    raise SystemExit("找不到 ffmpeg：请把 ffmpeg 加入 PATH 或用 --ffmpeg 指定")
-
-
-def extract(video: Path, work: Path, fps: int) -> None:
-    subprocess.run([which_ffmpeg(), "-v", "error", "-y", "-i", str(video),
+def extract(video: Path, work: Path, fps: int, *, ffmpeg: str) -> None:
+    subprocess.run([ffmpeg, "-v", "error", "-y", "-i", str(video),
                     "-vf", f"fps={fps},scale=-2:720", "-q:v", "2", str(work / "%04d.jpg")],
                    check=True)
 
@@ -52,8 +48,7 @@ def main() -> int:
         from mediapipe.tasks.python import vision
         from PIL import Image
     except ModuleNotFoundError as exc:
-        print(f"缺少依赖 {exc.name}：请用带 mediapipe 的解释器运行，例如\n"
-              r"  F:/jp_tmp_frames/venv_pose/Scripts/python.exe tools/pick_ref_window.py --video <路径>",
+        print(f"缺少依赖 {exc.name}：请用《新电脑部署清单》中的姿态环境运行。",
               file=sys.stderr)
         return 2
 
@@ -62,14 +57,16 @@ def main() -> int:
         print(f"视频不存在：{video}", file=sys.stderr)
         return 2
 
-    model = Path(r"F:/jp_tmp_frames/models/pose_landmarker_lite.task")
-    if not model.exists():
-        print("缺少姿态模型 pose_landmarker_lite.task", file=sys.stderr)
+    try:
+        model = pose_landmarker_path()
+        ffmpeg = require_ffmpeg()
+    except FileNotFoundError as exc:
+        print(exc, file=sys.stderr)
         return 2
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         work = Path(tmp)
-        extract(video, work, args.fps)
+        extract(video, work, args.fps, ffmpeg=ffmpeg)
         frames = sorted(work.glob("*.jpg"))
         if not frames:
             print("抽帧为空", file=sys.stderr)

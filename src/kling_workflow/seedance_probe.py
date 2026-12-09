@@ -16,6 +16,7 @@ import time
 
 import httpx
 
+from .local_media_paths import resolve_ffmpeg
 from .seedance_client import SeedanceClient, _public_url, _identifier, _unique_object
 from .seedance_credentials import SeedanceCredentialStore
 from .processing_log import ProcessingLog
@@ -136,11 +137,11 @@ def _synthetic_sources(root, folder, *, suffix=""):
     picture = Image.new("RGB", (360, 640), "white")
     ImageDraw.Draw(picture).rectangle((120, 270, 240, 390), fill="red")
     picture.save(image)
-    ffmpeg = Path((root / "04系统配置" / "ffmpeg路径.txt").read_text(encoding="utf-8-sig").strip())
-    if not ffmpeg.is_file():
+    ffmpeg = resolve_ffmpeg(project_root=root)
+    if ffmpeg is None:
         raise ValueError("local ffmpeg unavailable")
     result = subprocess.run([
-        str(ffmpeg), "-nostdin", "-hide_banner", "-loglevel", "error", "-n",
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-n",
         "-f", "lavfi", "-i", "testsrc2=size=360x640:rate=8:duration=4",
         "-f", "lavfi", "-i", "sine=frequency=523.25:sample_rate=44100:duration=4",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(video),

@@ -6,7 +6,7 @@
 只比较「动作序列本身」是否一致。
 
 用法（必须用带 mediapipe 的姿态环境）：
-    /f/jp_tmp_frames/venv_pose/Scripts/python.exe tools/pose_dtw_compare.py \
+    python tools/pose_dtw_compare.py \
         --a 成片.mp4 --b 源片.mp4 --b-ss 2.6 --b-t 4.9
 
 输出：归一化 DTW 距离（体长单位，越小越像）、规整路径长度、逐帧匹配明细。
@@ -24,15 +24,19 @@ import sys
 import tempfile
 from pathlib import Path
 
-FF = r"D:/ShadowBot/shadowbot-6.3.39/ffmpeg.exe"
-MODEL = r"F:/jp_tmp_frames/models/pose_landmarker_lite.task"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from kling_workflow.local_media_paths import pose_landmarker_path, require_ffmpeg  # noqa: E402
+
 FPS = 10
 MIN_VIS = 0.5
 MIN_JOINTS = 6
 
 
-def extract_frames(video: Path, work: Path, ss: float | None, t: float | None) -> list[Path]:
-    cmd = [FF, "-v", "error", "-y"]
+def extract_frames(
+    video: Path, work: Path, ss: float | None, t: float | None, *, ffmpeg: str
+) -> list[Path]:
+    cmd = [ffmpeg, "-v", "error", "-y"]
     if ss is not None:
         cmd += ["-ss", f"{ss:.3f}"]
     if t is not None:
@@ -45,7 +49,7 @@ def extract_frames(video: Path, work: Path, ss: float | None, t: float | None) -
     return files
 
 
-def load_poses(files: list[Path]) -> list:
+def load_poses(files: list[Path], *, model: Path) -> list:
     import cv2
     import mediapipe as mp
     import numpy as np
@@ -53,7 +57,7 @@ def load_poses(files: list[Path]) -> list:
     from mediapipe.tasks.python import vision
 
     opts = vision.PoseLandmarkerOptions(
-        base_options=mpp.BaseOptions(model_asset_path=MODEL),
+        base_options=mpp.BaseOptions(model_asset_path=str(model)),
         running_mode=vision.RunningMode.IMAGE, num_poses=1,
     )
     out = []
@@ -150,11 +154,20 @@ def main() -> int:
     ap.add_argument("--json-out", default=None, help="结果写盘路径")
     args = ap.parse_args()
 
-    with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
-        fa = extract_frames(Path(args.a), Path(d1), args.a_ss, args.a_t)
-        fb = extract_frames(Path(args.b), Path(d2), args.b_ss, args.b_t)
-        pa = load_poses(fa)
-        pb = load_poses(fb)
+    try:
+        model = pose_landmarker_path()
+        ffmpeg = require_ffmpeg()
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
+            fa = extract_frames(Path(args.a), Path(d1), args.a_ss, args.a_t, ffmpeg=ffmpeg)
+            fb = extract_frames(Path(args.b), Path(d2), args.b_ss, args.b_t, ffmpeg=ffmpeg)
+            pa = load_poses(fa, model=model)
+            pb = load_poses(fb, model=model)
+    except FileNotFoundError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    except ModuleNotFoundError as exc:
+        print(f"缺少依赖 {exc.name}：请用《新电脑部署清单》中的姿态环境运行。", file=sys.stderr)
+        return 2
     r = dtw(pa, pb)
     r["a"], r["b"] = args.a, args.b
     r["verdict"] = verdict(r["dtw_normalized"])

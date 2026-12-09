@@ -24,6 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from kling_workflow.local_media_paths import FFMPEG_SETUP_HINT  # noqa: E402
 from kling_workflow.media_audio import (  # noqa: E402
     _SEGMENT_WINDOW_SECONDS,
     resolve_ffmpeg,
@@ -95,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
 
     binary = resolve_ffmpeg()
     if binary is None:
-        print("FAIL 未找到 ffmpeg：请在 04系统配置/ffmpeg路径.txt 写入绝对路径", file=sys.stderr)
+        print(f"FAIL {FFMPEG_SETUP_HINT}", file=sys.stderr)
         return 2
     print(f"ffmpeg: {binary}")
 

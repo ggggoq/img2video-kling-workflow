@@ -31,7 +31,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import subprocess
 import sys
 import tempfile
@@ -42,6 +41,9 @@ import numpy as np
 from PIL import Image
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from kling_workflow.local_media_paths import require_ffmpeg  # noqa: E402
 
 # —— 阈值（与 docs/所有模型标准必看.md §6.9「手持感的下限」一致）——
 P90_MIN = 1.0          # 低于此值判"看不出手持"
@@ -71,16 +73,7 @@ class Run:
 
 
 def ffmpeg_path() -> str:
-    env = os.environ.get("KLING_FFMPEG")
-    if env and Path(env).is_file():
-        return env
-    for candidate in (
-        PROJECT_ROOT / "tools" / "ffmpeg.exe",
-        Path("D:/ShadowBot/shadowbot-6.3.39/ffmpeg.exe"),
-    ):
-        if candidate.is_file():
-            return str(candidate)
-    return "ffmpeg"
+    return require_ffmpeg()
 
 
 def _frames(video: Path, width: int = FRAME_WIDTH) -> list[Path]:

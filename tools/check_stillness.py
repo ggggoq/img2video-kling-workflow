@@ -73,12 +73,14 @@ check_stillness.py — 成片静止段闸门（§6.13）
 
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import numpy as np
 
-FF = r"D:/ShadowBot/shadowbot-6.3.39/ffmpeg.exe"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from kling_workflow.local_media_paths import require_ffmpeg  # noqa: E402
+
 SIZE = 96
 STEP = 0.1
 
@@ -86,7 +88,7 @@ STEP = 0.1
 def _frame_maps(path, fps, dur):
     """返回逐帧逐像素灰度差图 (n-1, SIZE, SIZE)；帧数不足返回 None。"""
     b = subprocess.run(
-        [FF, "-v", "error", "-y", "-i", str(path), "-t", f"{dur:.3f}",
+        [require_ffmpeg(), "-v", "error", "-y", "-i", str(path), "-t", f"{dur:.3f}",
          "-vf", f"fps={fps},scale={SIZE}:{SIZE}", "-pix_fmt", "gray",
          "-f", "rawvideo", "-"],
         capture_output=True).stdout
@@ -109,7 +111,7 @@ def _strip_diffs(path, fps, dur, x0, x1, tw=24):
     vf = (f"fps={fps},crop=iw*{x1 - x0:.3f}:ih:iw*{x0:.3f}:0,"
           f"scale={tw}:{SIZE}")
     b = subprocess.run(
-        [FF, "-v", "error", "-y", "-i", str(path), "-t", f"{dur:.3f}",
+        [require_ffmpeg(), "-v", "error", "-y", "-i", str(path), "-t", f"{dur:.3f}",
          "-vf", vf, "-pix_fmt", "gray", "-f", "rawvideo", "-"],
         capture_output=True).stdout
     n = len(b) // (tw * SIZE)
